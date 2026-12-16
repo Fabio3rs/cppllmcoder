@@ -272,18 +272,35 @@ SessionInfo BrainStore::loadSession(std::string_view session_id) const {
     return info;
 }
 
-std::vector<Message>
-BrainStore::loadMessages(std::string_view session_id) const {
+std::size_t BrainStore::sessionTokenCount(std::string_view session_id) const {
+    auto stmt = db_.prepare("SELECT COALESCE(SUM(token_count),0) FROM messages "
+                            "WHERE session_id = ?",
+                            "session token count");
+    stmt.bind(1, session_id);
+    if (stmt.step() != SQLITE_ROW)
+        throw std::runtime_error("failed to read session token count");
+    return static_cast<std::size_t>(sqlite3_column_int64(stmt.get(), 0));
+}
+
+std::vector<Message> BrainStore::loadMessages(std::string_view session_id,
+                                              int recent_limit) const {
     auto stmt = db_.prepare(
         R"sql(
         SELECT id, role, content, token_count, duration_ms,
                created_at, updated_at
         FROM messages
-        WHERE session_id = ?
+        WHERE id IN (
+            SELECT id FROM (
+                SELECT id FROM messages WHERE session_id = ?1
+                ORDER BY id DESC LIMIT ?2
+            )
+            UNION
+            SELECT MIN(id) FROM messages WHERE session_id = ?1 AND role = 'system'
+        )
         ORDER BY id ASC;
     )sql",
         "load messages");
-    stmt.bind(1, session_id);
+    stmt.bind(1, session_id).bind(2, recent_limit);
 
     std::vector<Message> out;
     while (stmt.step() == SQLITE_ROW) {

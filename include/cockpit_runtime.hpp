@@ -2,7 +2,6 @@
 
 #include "brain_store.hpp"
 #include "cockpit_state.hpp"
-#include "runtime_defaults.hpp"
 #include "tool_registry.hpp"
 
 #include <memory>

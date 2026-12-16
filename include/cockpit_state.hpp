@@ -1,7 +1,5 @@
 #pragma once
 
-#include "agent_driver.hpp"
-#include "brain_store.hpp"
 #include "cockpit_chat.hpp"
 
 #include <chrono>
@@ -9,6 +7,8 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <string_view>
+#include <utility>
 #include <vector>
 
 #include <ftxui/dom/elements.hpp>
@@ -109,7 +109,6 @@ struct CockpitState {
     bool show_help = false;
     bool chat_auto_scroll = true;
     float chat_scroll_position = 1.0F;
-    std::optional<std::string> next_injection;
 
     std::string input_value;
     std::string current_action = "Initializing...";
@@ -148,4 +147,5 @@ std::string detectGitBranch();
 std::chrono::system_clock::time_point parseSqliteTimestamp(std::string_view ts);
 void flattenTasks(const std::vector<std::shared_ptr<TaskNode>> &roots,
                   std::vector<std::shared_ptr<TaskNode>> &out);
+struct SessionSummary;
 void printSessionTable(const std::vector<SessionSummary> &sessions);

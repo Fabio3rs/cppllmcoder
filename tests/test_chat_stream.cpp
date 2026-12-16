@@ -4,6 +4,7 @@
 #include "llm/retry_policy.hpp"
 #include "llm_chat_streamer.hpp"
 #include "mock_openai_server.hpp"
+#include <SseParser.hpp>
 #include <atomic>
 #include <chrono>
 #include <future>
@@ -84,7 +85,7 @@ TEST(ChatStreaming, StopEarlyAbortsStream) {
 
     std::string collected;
     bool done = false;
-    bool errored = false;
+    bool cancelled = false;
     int calls = 0;
 
     openai.chat.stream(
@@ -102,14 +103,13 @@ TEST(ChatStreaming, StopEarlyAbortsStream) {
                      },
                      [&] { done = true; },
                      [&](const openai::StreamError &err) {
-                         (void)err;
-                         errored = true;
+                         cancelled = err.cancelled;
                      },
                      {},
                  });
 
-    EXPECT_FALSE(errored);
-    EXPECT_TRUE(done);
+    EXPECT_TRUE(cancelled);
+    EXPECT_FALSE(done);
     EXPECT_EQ(collected, "hello ");
 
     server.stop();
@@ -206,7 +206,7 @@ TEST(ChatStreaming, StopWhileWaitingReturnsCleanly) {
 
     std::string collected;
     bool done = false;
-    bool errored = false;
+    bool cancelled = false;
     std::atomic<bool> stop_requested{false};
     std::promise<void> started;
     auto started_future = started.get_future();
@@ -227,8 +227,7 @@ TEST(ChatStreaming, StopWhileWaitingReturnsCleanly) {
                 },
                 [&] { done = true; },
                 [&](const openai::StreamError &err) {
-                    (void)err;
-                    errored = true;
+                    cancelled = err.cancelled;
                 },
                 [&] {
                     return stop_requested.load()
@@ -243,17 +242,14 @@ TEST(ChatStreaming, StopWhileWaitingReturnsCleanly) {
     stop_requested.store(true);
     worker.join();
 
-    EXPECT_FALSE(errored);
-    EXPECT_TRUE(done);
+    EXPECT_TRUE(cancelled);
+    EXPECT_FALSE(done);
     EXPECT_TRUE(collected.empty());
 
     server.stop();
 }
 
 TEST(SseParser, HandlesCRLFAndMultipleDataLines) {
-    using openai::_detail::SseEvent;
-    using openai::_detail::SseParser;
-
     std::vector<SseEvent> events;
     SseParser parser([&](const SseEvent &ev) { events.push_back(ev); });
 
@@ -264,7 +260,7 @@ TEST(SseParser, HandlesCRLFAndMultipleDataLines) {
                               "data: [DONE]\r\n"
                               "\r\n";
 
-    ASSERT_TRUE(parser.feed(chunk));
+    ASSERT_EQ(parser.feed(chunk), StreamControl::Continue);
     ASSERT_EQ(events.size(), 2u);
     EXPECT_EQ(events[0].event, "foo");
     EXPECT_EQ(events[0].data, "line1\nline2");

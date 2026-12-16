@@ -2,13 +2,13 @@
 
 #include "agent_types.hpp"
 
-#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <functional>
 #include <mutex>
 #include <optional>
 #include <string>
+#include <utility>
 
 // TUI-aware consent provider: instead of blocking on stdin, it posts
 // a pending approval to the cockpit state and waits for the UI thread
@@ -20,11 +20,25 @@ class CockpitConsentProvider : public IToolConsentProvider {
     using RequestCallback = std::function<void(const ToolInvocationContext &ctx,
                                                const std::string &approval_id)>;
 
-    explicit CockpitConsentProvider(bool auto_approve = false)
-        : auto_approve_(auto_approve) {}
+    explicit CockpitConsentProvider(
+        bool auto_approve = false,
+        std::chrono::milliseconds timeout = std::chrono::seconds(120))
+        : auto_approve_(auto_approve), timeout_(timeout) {}
 
     void set_auto_approve(bool v) {
-        auto_approve_.store(v, std::memory_order_relaxed);
+        std::lock_guard lock(mutex_);
+        auto_approve_ = v;
+    }
+
+    void beginTurn() {
+        std::lock_guard lock(mutex_);
+        cancelled_ = false;
+    }
+
+    void cancelTurn() {
+        std::lock_guard lock(mutex_);
+        cancelled_ = true;
+        cv_.notify_all();
     }
 
     void set_request_callback(RequestCallback cb) {
@@ -35,60 +49,53 @@ class CockpitConsentProvider : public IToolConsentProvider {
     // Called by the agent thread (via ToolRegistry wiring).
     // Blocks until the TUI thread calls resolve().
     ToolDecision requestToolUse(const ToolInvocationContext &ctx) override {
-        if (auto_approve_.load(std::memory_order_relaxed)) {
-            return ToolDecision{ToolDecisionKind::Allow, "auto-approved", {}};
-        }
-
-        const std::string approval_id =
-            "consent-" + std::to_string(++counter_) + "-" + ctx.metadata.name;
-
-        {
-            std::lock_guard lock(mutex_);
-            pending_id_ = approval_id;
-            pending_decision_.reset();
-            if (on_request_) {
-                on_request_(ctx, approval_id);
-            }
-        }
-
-        // Wait for TUI to resolve
         std::unique_lock lock(mutex_);
-        cv_.wait_for(lock, std::chrono::seconds(120), [&] {
-            return pending_decision_.has_value() || pending_id_.empty();
+        if (cancelled_ || !pending_id_.empty()) {
+            return {ToolDecisionKind::Deny,
+                    "turn cancelled or approval pending",
+                    {}};
+        }
+        if (auto_approve_)
+            return {ToolDecisionKind::Allow, "auto-approved", {}};
+        if (!on_request_)
+            return {ToolDecisionKind::Deny, "no operator available", {}};
+
+        pending_id_ =
+            "consent-" + std::to_string(++counter_) + "-" + ctx.metadata.name;
+        on_request_(ctx, pending_id_);
+        cv_.wait_for(lock, timeout_, [&] {
+            return cancelled_ || pending_decision_.has_value();
         });
-
-        if (pending_decision_.has_value()) {
-            auto d = *pending_decision_;
-            pending_id_.clear();
-            pending_decision_.reset();
-            return d;
-        }
-
-        // Timeout or spurious wakeup → deny
         pending_id_.clear();
-        return ToolDecision{ToolDecisionKind::Deny, "approval timeout", {}};
+        auto decision = std::exchange(pending_decision_, std::nullopt);
+        if (cancelled_)
+            return {ToolDecisionKind::Deny, "turn cancelled", {}};
+        return decision.value_or(
+            ToolDecision{ToolDecisionKind::Deny, "approval timeout", {}});
     }
 
-    // Called by the TUI thread when the user approves or denies.
-    void resolve(const std::string &approval_id, ToolDecision decision) {
+    bool resolve(const std::string &approval_id, ToolDecision decision) {
         std::lock_guard lock(mutex_);
-        if (pending_id_ == approval_id) {
-            pending_decision_ = std::move(decision);
-            cv_.notify_all();
-        }
+        if (cancelled_ || pending_decision_ || pending_id_.empty() ||
+            pending_id_ != approval_id)
+            return false;
+        pending_decision_ = std::move(decision);
+        cv_.notify_all();
+        return true;
     }
 
-    // Check if there's a pending consent request.
     std::optional<std::string> pending_approval_id() const {
         std::lock_guard lock(mutex_);
-        if (pending_id_.empty())
+        if (cancelled_ || pending_decision_ || pending_id_.empty())
             return std::nullopt;
         return pending_id_;
     }
 
   private:
-    std::atomic<bool> auto_approve_{false};
-    std::atomic<int> counter_{0};
+    bool auto_approve_;
+    const std::chrono::milliseconds timeout_;
+    bool cancelled_ = false;
+    int counter_ = 0;
     mutable std::mutex mutex_;
     std::condition_variable cv_;
     std::string pending_id_;

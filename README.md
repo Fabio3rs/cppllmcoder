@@ -153,6 +153,43 @@ Important implementation ideas:
 * SIMD-assisted search for large binary scanning
 * strict separation between orchestration and reasoning
 
+### HTTP and streaming dependencies
+
+The `vendor/openai-cpp` submodule uses [CppRequests](https://github.com/Fabio3rs/cpprequests)
+for HTTP and server-sent events. CMake looks for an installed `cpprequests`
+package by default. Set `CMAKE_PREFIX_PATH` if it is under a custom prefix.
+To build with a sibling checkout instead, run the following from the project root.
+
+```sh
+cmake -S . -B build -DOPENAI_CPP_CPPREQUESTS_SOURCE_DIR="$PWD/../CppRequests"
+cmake --build build
+```
+
+For a fresh build without a local package or checkout, pass
+`-DOPENAI_CPP_FETCH_CPPREQUESTS=ON` to fetch the revision pinned by
+`openai-cpp`. That revision requires libcurl 7.85 or newer.
+
+### Cockpit controls
+
+Use `Tab` or `Shift+Tab` to move between the tab bar, the active panel and
+the message editor. Arrow keys change the selected tab or list item. Press
+`F1` for help, `F2` to toggle the inspector and `Ctrl+C` to quit.
+
+| Command | Effect |
+| --- | --- |
+| `/approve`, `/deny` | Decide the next pending request. Requests expire after 120 seconds. |
+| `/inject P_42` | Queue the source and summary of a pointer listed in Pointers for the next model request. |
+| `/stop` | Cancel the current turn, including pending approval or HTTP streaming. A tool already running may finish first. |
+| `/stats` | Show tokens, tasks, pointers and pending approvals. |
+| `/mode ask`, `/mode guide` | Require operator approval. |
+| `/mode agent`, `/mode yolo` | Enable automatic approval. |
+
+The cockpit handles slash commands locally and reports unknown commands.
+The agent keeps up to 512 messages in context, including the initial system
+prompt. The interface retains up to 512 chat items and 1,000 local log entries.
+SQLite keeps the persisted session history. Restoring a session counts tokens
+across the entire session.
+
 ## 2. Tool-Calling Language
 
 **Technology:** Lua 5.4 + Sol3

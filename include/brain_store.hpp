@@ -28,7 +28,10 @@ class BrainStore {
     int64_t insertMessage(Message &msg);
     int64_t insertMessage(const Message &msg);
     SessionInfo loadSession(std::string_view session_id) const;
-    std::vector<Message> loadMessages(std::string_view session_id) const;
+    // A positive limit also retains the initial system message.
+    std::vector<Message> loadMessages(std::string_view session_id,
+                                      int recent_limit = -1) const;
+    std::size_t sessionTokenCount(std::string_view session_id) const;
     std::vector<SessionSummary> listSessions() const;
     int64_t insertToolInvocation(const ToolInvocationContext &ctx,
                                  const ToolDecision &decision,

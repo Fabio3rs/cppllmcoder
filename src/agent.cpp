@@ -9,6 +9,7 @@
 #include "time_utils.hpp"
 #include "utils/utf8_text.hpp"
 #include "uuid_utils.hpp"
+#include <algorithm>
 #include <cctype>
 #include <cstddef>
 #include <cstdio>
@@ -21,6 +22,8 @@
 #include <utility>
 
 namespace {
+constexpr int kMaxHistory = 512;
+
 std::string build_params_json(const SessionInfo &s) {
     nlohmann::json j;
     j["model"] = s.model;
@@ -75,13 +78,13 @@ Agent::Agent(const app::Options &opts, std::shared_ptr<ToolRegistry> tools,
     if (options.restore_history && brain_store) {
         try {
             session_info = brain_store->loadSession(session_info.id);
-            history = brain_store->loadMessages(session_info.id);
+            history = brain_store->loadMessages(session_info.id, kMaxHistory);
             messages_cache.clear();
-            total_tokens = 0;
+            total_tokens = brain_store->sessionTokenCount(session_info.id);
             for (const auto &msg : history) {
                 append_to_cache(msg);
-                total_tokens += static_cast<size_t>(msg.token_count);
             }
+            prune_context();
             if (stats_recorder && total_tokens > 0) {
                 stats_recorder->incrementTokenCount(
                     static_cast<int>(total_tokens));
@@ -273,8 +276,6 @@ std::string Agent::run_step(std::string_view input, IAgentDriver &driver,
 
         iterations++;
 
-        prune_context(); // Placeholder for context compression/sliding window
-
         nlohmann::json req;
         req["model"] = options.model;
         req["messages"] = messages_cache;
@@ -289,6 +290,10 @@ std::string Agent::run_step(std::string_view input, IAgentDriver &driver,
         const auto end = now_steady();
         const auto duration = elapsed_ms(start, end);
 
+        // Never persist or execute a partial tool call after cancellation.
+        if (driver.stop_requested()) {
+            break;
+        }
         full_reply += reply;
 
         const auto now_after = now_system();
@@ -422,19 +427,26 @@ void Agent::add_to_history(Message msg) {
     history.emplace_back(std::move(msg));
     persist_message(history.back()); // Updates the ID in history.back()
     append_to_cache(history.back());
+    prune_context();
 }
 
 void Agent::prune_context() {
-    // When implementing pruning, remember to:
-    // messages_cache.erase(messages_cache.begin(), messages_cache.begin() + N);
-
-    [[maybe_unused]] constexpr std::string_view prompt_for_compression =
-        "Re-encode the chat conversation as a Roman Lapidary Inscription. Use "
-        "the 'Scriptio Continua' philosophy (minimal formatting) but with "
-        "spaces. Focus on: Subject + Accomplishment + Tools. To cite use "
-        "P_{id} from <id>id</id> (eg P_123). Use advanced latin constructions "
-        "(eg ablative absolute) to replace conditional phrases, etc. Treat Lib "
-        "and lang names as indeclinable. No lists. No pleasantries.";
+    // Keep the system prompt and a recent window. SQLite retains the full
+    // session.
+    if (history.size() <= kMaxHistory)
+        return;
+    const auto first = history.front().role == MessageRole::System ? 1 : 0;
+    auto end = history.end() - kMaxHistory + first;
+    // Avoid starting the retained context with an orphaned tool response.
+    auto next_user = std::find_if(end, history.end(), [](const Message &msg) {
+        return msg.role == MessageRole::User;
+    });
+    if (next_user != history.end())
+        end = next_user;
+    const auto offset = end - history.begin();
+    history.erase(history.begin() + first, end);
+    messages_cache.erase(messages_cache.begin() + first,
+                         messages_cache.begin() + offset);
 }
 
 std::string Agent::prune_message(const Message &msg_ref) const {

@@ -15,6 +15,7 @@ extern "C" {
 }
 
 #include <atomic>
+#include <future>
 #include <nlohmann/json.hpp>
 #include <openai/openai.hpp>
 #include <optional>
@@ -532,3 +533,34 @@ TEST(AgentRunStep, SendsOnlyFinalLuaResultAfterChainedCalls) {
     EXPECT_EQ(next_messages.dump().find("cmake_minimum_required"), std::string::npos);
 }
 #endif
+
+TEST(ChatStreamer, DriverCanCancelBeforeServerSendsHeaders) {
+    using namespace std::chrono_literals;
+    std::promise<void> received;
+    std::promise<void> release;
+    auto gate = release.get_future().share();
+    test_support::MockOpenAIServer server;
+    server.setRawChatHandler([&](const json &, httplib::Response &res) {
+        received.set_value();
+        gate.wait_for(10s);
+        res.set_content("data: [DONE]\n\n", "text/event-stream");
+    });
+    server.start();
+    openai::OpenAI client{"dummy", "", false, server.baseUrl() + "/v1/"};
+    client.setTimeouts(2s, 10s);
+    llm::ChatStreamer streamer(client);
+    TestDriver driver;
+    auto result = std::async(std::launch::async, [&] {
+        return streamer.stream({{"model", "mock-model"},
+                                {"messages", json::array()},
+                                {"stream", true}},
+                               driver);
+    });
+    EXPECT_EQ(received.get_future().wait_for(5s), std::future_status::ready);
+    driver.request_stop();
+    auto status = result.wait_for(5s);
+    release.set_value();
+    EXPECT_EQ(status, std::future_status::ready);
+    EXPECT_TRUE(result.get().empty());
+    EXPECT_TRUE(driver.tokens.empty());
+}

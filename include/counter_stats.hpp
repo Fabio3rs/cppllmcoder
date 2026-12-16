@@ -1,6 +1,7 @@
 #pragma once
 
 #include "agent.hpp"
+#include <atomic>
 
 // In-memory token counter for the PoC.
 class CounterStatsRecorder : public IStatsRecorder {
@@ -9,5 +10,5 @@ class CounterStatsRecorder : public IStatsRecorder {
     size_t totalTokens() const override;
 
   private:
-    size_t total_tokens_ = 0;
+    std::atomic_size_t total_tokens_{0};
 };

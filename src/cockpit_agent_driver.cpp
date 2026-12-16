@@ -9,6 +9,8 @@ void CockpitAgentDriver::on_token(std::string_view token) {
 }
 
 void CockpitAgentDriver::on_turn_complete(std::string_view response) {
+    if (stop_requested())
+        return;
     bus_->post(EvTurnComplete{agent_id_, std::string(response)});
 }
 

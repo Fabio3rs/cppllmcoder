@@ -26,6 +26,7 @@ class CockpitAgentDriver final : public IAgentDriver {
 
     bool stop_requested() const override;
     void request_stop() override;
+    void beginTurn() { stop_.store(false); }
 
     std::optional<std::string> next_injection() override;
     void inject(std::string message) override;

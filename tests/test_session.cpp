@@ -1,5 +1,7 @@
 #include "agent.hpp"
 #include "brain_store.hpp"
+#include "counter_stats.hpp"
+#include "uuid_utils.hpp"
 #include <chrono>
 #include <filesystem>
 #include <gtest/gtest.h>
@@ -138,4 +140,50 @@ TEST(AgentSession, RestoresHistoryFromDb) {
     EXPECT_EQ(agent.get_session_info().id, "sess-restore");
 
     fs::remove(db_path, ec);
+}
+
+TEST(AgentSession, LongSessionRestoresRecentContextAndFullTokenCount) {
+    namespace fs = std::filesystem;
+    const auto id = utils::generate_uuid_v4();
+    const auto path = fs::temp_directory_path() / (id + ".db");
+    {
+        auto store = BrainStore::open(path.string(), false);
+        SessionInfo session;
+        session.id = id;
+        session.model = "mock";
+        session.params_json = "{}";
+        store.ensureSession(session);
+        Message msg{};
+        msg.session_id = id;
+        msg.created_at = msg.updated_at = "2024-01-01 00:00:00.000";
+        msg.token_count = 1;
+        msg.role = MessageRole::System;
+        msg.content = "keep me";
+        store.insertMessage(msg);
+        msg.role = MessageRole::User;
+        for (int i = 0; i < 520; ++i) {
+            msg.id = 0;
+            msg.content = std::to_string(i);
+            store.insertMessage(msg);
+        }
+    }
+    {
+        app::Options opts;
+        opts.db_path = path.string();
+        opts.session_id_override = id;
+        opts.restore_history = true;
+        auto stats = std::make_shared<CounterStatsRecorder>();
+        Agent agent(opts, nullptr, nullptr, nullptr, nullptr, stats);
+        const auto &history = agent.get_history();
+        ASSERT_EQ(history.size(), 512U);
+        EXPECT_EQ(history.front().content, "keep me");
+        EXPECT_EQ(history.back().content, "519");
+        EXPECT_EQ(agent.get_messages_cache().size(), history.size());
+        EXPECT_EQ(stats->totalTokens(), 521U);
+    }
+    {
+        auto store = BrainStore::open(path.string(), false);
+        EXPECT_EQ(store.loadMessages(id).size(), 521U);
+    }
+    fs::remove(path);
 }

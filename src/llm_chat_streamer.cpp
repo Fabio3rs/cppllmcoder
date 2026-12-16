@@ -72,13 +72,23 @@ std::string ChatStreamer::stream(nlohmann::json request, IAgentDriver &driver,
                 last_error = err;
             },
             // control
-            [&] { return control_.load(); }};
+            [&] {
+                return driver.stop_requested() ? openai::StreamControl::Stop
+                                               : control_.load();
+            }};
 
         try {
             client_.chat.stream(request, cb); // keep request for retries
         } catch (const std::exception &e) {
             saw_error = true;
             last_error = {e.what(), {}, 0, -1};
+        }
+
+        // openai-cpp reports intentional stops through on_error. Preserve the
+        // partial reply without classifying cancellation as a retryable error.
+        if (saw_error && last_error.cancelled) {
+            driver.on_turn_complete(response_buf);
+            return response_buf;
         }
 
         // ── Success ─────────────────────────────────────────────────────────

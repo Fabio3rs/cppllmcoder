@@ -1,13 +1,11 @@
 #pragma once
 
-#include "cockpit_runtime.hpp"
+#include "runtime_defaults.hpp"
 
 #include "agent.hpp"
 #include "cockpit_consent.hpp"
 #include "options.hpp"
-#include "prompt_consent.hpp"
 #include <memory>
-#include <openai/openai.hpp>
 
 struct CockpitAppDeps {
     app::Options options;
