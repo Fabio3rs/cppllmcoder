@@ -167,5 +167,17 @@ TEST(LuaContextReturnTypes, SerializesTables) {
     )lua");
 
     ASSERT_TRUE(res.has_value());
-    EXPECT_EQ(*res, "{\"a\":1.000000,\"b\":[2.000000,3.000000]}");
+    EXPECT_EQ(*res, "{\"a\":1,\"b\":[2,3]}");
+}
+
+TEST(LuaContextReturnTypes, PreservesNumbersAndRejectsInvalidTables) {
+    LuaContext lua;
+    EXPECT_EQ(lua.execute("return 9007199254740993").value(), "9007199254740993");
+    EXPECT_EQ(lua.execute("return 0.123456789").value(), "0.123456789");
+    EXPECT_FALSE(lua.execute("return {[1.5]=1}"));
+    EXPECT_FALSE(lua.execute("return {[math.huge]=true}"));
+    EXPECT_FALSE(lua.execute("return {x=true,[2]=1}"));
+    EXPECT_FALSE(lua.execute("return 0/0"));
+    EXPECT_FALSE(lua.execute("local t={}; t.x=t; return t"));
+    EXPECT_EQ(lua.execute("local t={}; return {t,t}").value(), "[{},{}]");
 }

@@ -5,14 +5,10 @@
 std::string DefaultPromptManager::buildSystemPrompt(
     [[maybe_unused]] const Agent &agent) const {
     std::string_view head =
-        R"(You are CPP-LLM-CODER. You operate via LUA scripts v5.4.
-Whenever you need to interact with the system (files, databases, etc.), use the following format:
-
-Reasoning: [your reasoning here]
+        R"(You are CPP-LLM-CODER. Use one Lua 5.4 block for related calls. Only return what the user needs.
 <code>
-  -- You Lua code here
-  local result = fs.ls(".")
-  return result[1]
+  local files = fs.ls(".")
+  return files[1]
 </code>
 
 )";

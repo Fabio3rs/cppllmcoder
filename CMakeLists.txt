@@ -8,7 +8,7 @@ set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 set(CMAKE_CXX_EXTENSIONS ON)
 set(CMAKE_C_EXTENSIONS ON)
 
-if (${CMAKE_BUILD_TYPE} STREQUAL "Debug")
+if (CMAKE_BUILD_TYPE STREQUAL "Debug")
     set(SHOULD_ENABLE_SANITIZERS ON)
 else()
     set(SHOULD_ENABLE_SANITIZERS OFF)
@@ -19,7 +19,28 @@ option(ENABLE_SANITIZERS "Enable sanitizers" ${SHOULD_ENABLE_SANITIZERS})
 
 # Dependências
 find_package(SQLite3 REQUIRED)
-find_package(Lua REQUIRED)
+find_package(Lua 5.4 REQUIRED)
+option(ENABLE_MCP "Enable the Linux MCP stdio client" OFF)
+if(ENABLE_MCP)
+    if(NOT CMAKE_SYSTEM_NAME STREQUAL "Linux")
+        message(FATAL_ERROR "The MCP process adapter requires Linux")
+    endif()
+    option(FETCH_MCP "Build the pinned libmcp-cxx revision from source" OFF)
+    if(FETCH_MCP)
+        if(CMAKE_VERSION VERSION_LESS 3.25)
+            message(FATAL_ERROR "FETCH_MCP requires CMake 3.25 or newer")
+        endif()
+        include(FetchContent)
+        FetchContent_Declare(mcp_cpp
+            GIT_REPOSITORY https://github.com/Fabio3rs/libmcp-cxx.git
+            GIT_TAG b927ae5fd455c568efc7e941e2938c993b79dbed
+            SYSTEM
+        )
+        FetchContent_MakeAvailable(mcp_cpp)
+    else()
+        find_package(mcp_cpp CONFIG REQUIRED COMPONENTS stdio)
+    endif()
+endif()
 
 set(SOL2_TESTS OFF CACHE BOOL "" FORCE)
 set(SOL2_EXAMPLES OFF CACHE BOOL "" FORCE)
@@ -139,6 +160,11 @@ target_link_libraries(cppllmcoder_lib PUBLIC SQLite::SQLite3 sqlite_vec ${LUA_LI
     ftxui::component
     utf8proc
 )
+if(ENABLE_MCP)
+    # Keep nlohmann::json ABI consistent across consumers of agent.hpp.
+    target_link_libraries(cppllmcoder_lib PUBLIC mcp::stdio)
+    target_compile_definitions(cppllmcoder_lib PUBLIC CPPLLMCODER_MCP)
+endif()
 add_executable(cppllmcoder "src/main.cpp")
 target_link_libraries(cppllmcoder cppllmcoder_lib)
 

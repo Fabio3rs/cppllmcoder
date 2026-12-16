@@ -31,3 +31,12 @@ target_sources(cppllmcoder_tests PRIVATE
 gtest_discover_tests(cppllmcoder_tests TEST_LIST allTests PROPERTIES
     ENVIRONMENT "LSAN_OPTIONS=detect_leaks=0:suppressions=${CMAKE_SOURCE_DIR}/lsan.supp"
     DISCOVERY_MODE PRE_TEST)
+
+if(ENABLE_MCP)
+    add_executable(mock_mcp_server mock_mcp_server.cpp)
+    target_link_libraries(mock_mcp_server PRIVATE mcp::stdio)
+    target_sources(cppllmcoder_tests PRIVATE test_mcp_tools.cpp)
+    target_compile_definitions(cppllmcoder_tests PRIVATE
+        MOCK_MCP_SERVER="$<TARGET_FILE:mock_mcp_server>")
+    add_dependencies(cppllmcoder_tests mock_mcp_server)
+endif()

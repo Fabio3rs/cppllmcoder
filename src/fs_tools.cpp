@@ -1,4 +1,5 @@
 #include "fs_tools.hpp"
+#include "lua_values.hpp"
 
 #include "agent.hpp"
 #include "done_task_tool.hpp"
@@ -400,7 +401,8 @@ class FsListTool final : public ITool, private FsToolBase {
             return a.relpath < b.relpath;
         });
 
-        sol::table arr = lua.create_table(static_cast<int>(rows.size()), 0);
+        sol::table arr = rows.empty() ? lua_values::arrayTable(lua)
+                                      : lua.create_table(static_cast<int>(rows.size()), 0);
         int idx = 1;
         for (const auto &r : rows) {
             sol::table t = lua.create_table();

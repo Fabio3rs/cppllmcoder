@@ -5,13 +5,40 @@
 #include "options.hpp"
 #include <array>
 #include <span>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 
 namespace app {
 
 
-inline constexpr std::array<cli::OptionSpec<Options>, 11> OPTION_SPECS = {{
+inline constexpr auto OPTION_SPECS = std::to_array<cli::OptionSpec<Options>>({
+#ifdef CPPLLMCODER_MCP
+    {
+        .long_name = "mcp-stdio",
+        .short_name = '\0',
+        .takes_value = true,
+        .value_name = "<nome=/path>",
+        .help = "Habilita um servidor MCP via stdio.",
+        .long_help = "Repita nome=/caminho/absoluto para cada executável confiável, sem argumentos.",
+        .allowed_values = {},
+        .apply = [](Options &cfg, std::string_view val) {
+            const auto eq = val.find('=');
+            const auto name = val.substr(0, eq);
+            constexpr std::string_view letters =
+                "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_";
+            if (eq == val.npos || name.empty() || !letters.contains(name.front()) ||
+                name.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_0123456789") != name.npos ||
+                name == "list" || name == "array" || name == "null" ||
+                !val.substr(eq + 1).starts_with('/')) {
+                throw std::invalid_argument("Use --mcp-stdio nome=/caminho/absoluto (list, array e null são reservados)");
+            }
+            if (!cfg.mcp_stdio.emplace(name, val.substr(eq + 1)).second)
+                throw std::invalid_argument("Nome de servidor MCP duplicado");
+        },
+        .required = false
+    },
+#endif
     {
         .long_name = "verbose",
         .short_name = 'v',
@@ -139,7 +166,7 @@ inline constexpr std::array<cli::OptionSpec<Options>, 11> OPTION_SPECS = {{
         },
         .required = false
     }
-}};
+});
 
 inline cli::OptionParser<Options> create_parser() {
     return cli::OptionParser<Options>(OPTION_SPECS)

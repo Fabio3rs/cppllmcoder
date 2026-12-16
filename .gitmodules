@@ -6,7 +6,7 @@
 	url = https://github.com/ThePhD/sol2.git
 [submodule "vendor/openai-cpp"]
 	path = vendor/openai-cpp
-	url = https://github.com/olrea/openai-cpp.git
+	url = https://github.com/Fabio3rs/openai-cpp.git
 [submodule "vendor/FTXUI"]
 	path = vendor/FTXUI
 	url = https://github.com/ArthurSonzogni/FTXUI.git

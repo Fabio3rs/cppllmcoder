@@ -40,7 +40,13 @@ int main(int argc, char *argv[]) {
             std::filesystem::absolute(std::filesystem::current_path()).string();
     }
 
-    auto runtime = buildDefaultRuntime(cfg, ".cppllmcoder/agent.log", false);
+    RuntimeDefaults runtime;
+    try {
+        runtime = buildDefaultRuntime(cfg, ".cppllmcoder/agent.log", false);
+    } catch (const std::exception &ex) {
+        std::println(stderr, "Erro ao iniciar runtime: {}", ex.what());
+        return 1;
+    }
     auto cockpit_consent =
         std::make_shared<CockpitConsentProvider>(cfg.auto_approve);
     runtime.consent = cockpit_consent;

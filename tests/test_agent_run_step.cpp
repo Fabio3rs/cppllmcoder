@@ -1,6 +1,12 @@
 #include <gtest/gtest.h>
 
 #include "agent.hpp"
+#ifdef CPPLLMCODER_MCP
+#include "fs_tools.hpp"
+#include "mcp_tools.hpp"
+#include "prompt_manager.hpp"
+#include "tool_registry.hpp"
+#endif
 #include "llm_chat_streamer.hpp"
 #include "mock_openai_server.hpp"
 
@@ -474,3 +480,55 @@ TEST(AgentRunStep, CompressesUnicodeToolOutputWithoutBreakingUtf8) {
 
     server.stop();
 }
+
+#ifdef CPPLLMCODER_MCP
+TEST(AgentRunStep, SendsOnlyFinalLuaResultAfterChainedCalls) {
+    json next_messages;
+    test_support::MockOpenAIServer server;
+    server.setChatStreamHandler([&](const json &body, httplib::Response &res) {
+        const auto &messages = body.at("messages");
+        const bool first = messages.size() == 2;
+        if (!first)
+            next_messages = messages;
+        const std::string reply = first ? R"lua(<code>
+            local file = fs.read("CMakeLists.txt", 0, 512)
+            local a = assert(mcp.one.echo({source=file.data}))
+            local name = a.structuredContent.source:match("project%((%w+)")
+            local b = assert(mcp.two.echo({name=assert(name)}))
+            return table.concat({"Projeto", b.structuredContent.name}, " = ")
+        </code>)lua" : "done";
+        json chunk;
+        chunk["choices"][0]["delta"]["content"] = reply;
+        res.set_content("data: " + chunk.dump() + "\n\ndata: [DONE]\n\n",
+                        "text/event-stream");
+    });
+    try {
+        server.start();
+    } catch (...) {
+        GTEST_SKIP() << "mock server unavailable";
+    }
+    auto opts = make_opts(":memory:", server.baseUrl() + "/v1/");
+    opts.max_iterations = 2;
+    auto tools = std::make_shared<DefaultToolRegistry>();
+    registerFilesystemTools(*tools, CMAKE_SOURCE_DIR);
+    registerMcpTools(*tools, {{"one", MOCK_MCP_SERVER}, {"two", MOCK_MCP_SERVER}});
+    Agent agent(opts, tools, std::make_shared<DefaultPromptManager>(),
+                std::make_shared<AllowAllConsent>(), std::make_shared<NullLogger>(),
+                std::make_shared<CounterStats>());
+    openai::OpenAI openai{"dummy", "", false, opts.endpoint};
+    TestDriver driver;
+    agent.run_step("Retorne apenas o nome do projeto", driver, openai);
+    server.stop();
+
+    ASSERT_EQ(driver.tool_events.size(), 1u);
+    const auto &event = driver.tool_events.front();
+    ASSERT_TRUE(event.success) << event.summary;
+    EXPECT_EQ(event.name, "lua");
+    EXPECT_EQ(event.summary, "Projeto = cppllmcoder");
+    ASSERT_EQ(next_messages.size(), 4u);
+    EXPECT_EQ(next_messages.back().at("role"), "tool");
+    EXPECT_TRUE(next_messages.back().at("content").get<std::string>().starts_with(
+        event.summary));
+    EXPECT_EQ(next_messages.dump().find("cmake_minimum_required"), std::string::npos);
+}
+#endif

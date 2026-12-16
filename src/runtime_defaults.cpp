@@ -2,6 +2,7 @@
 
 #include "db_tools.hpp"
 #include "fs_tools.hpp"
+#include "mcp_tools.hpp"
 
 RuntimeDefaults buildDefaultRuntime(const app::Options &opts,
                                     const std::string &log_path,
@@ -18,6 +19,11 @@ RuntimeDefaults buildDefaultRuntime(const app::Options &opts,
         registerBrainDbTools(*registry, r.brain_store->raw_db(),
                              max_read_bytes);
     }
+#ifdef CPPLLMCODER_MCP
+    if (registry && !opts.mcp_stdio.empty()) {
+        registerMcpTools(*registry, opts.mcp_stdio);
+    }
+#endif
     r.tools = std::move(registry);
     r.done_signal = std::move(done_signal);
     r.prompts = std::make_shared<DefaultPromptManager>();

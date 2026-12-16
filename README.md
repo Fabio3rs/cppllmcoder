@@ -176,8 +176,49 @@ Why Lua:
 * excellent C++ interoperability through Sol3
 * much lower ceremony than schemas with deeply nested JSON
 
-Each exposed tool returns a compact JSON envelope (`status`, `data`, `elapsed_ms`, `timestamp`) so the LLM sees the same timing metadata that lands in `execution_logs`.
-The intended model is not "function calling" in the usual API sense, but **programmable interaction with a controlled runtime**.
+Tools exchange native Lua values inside a script. The agent converts the final
+return value to text for the conversation and uses JSON for structured logs.
+An explicit `return nil, "message"` reports a failed script.
+
+### Named MCP servers
+
+On Linux with glibc 2.34 or newer, enable the optional `mcp_cpp` stdio client
+and supply one trusted executable per server. The paths below are examples.
+
+```sh
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Debug -DENABLE_MCP=ON \
+    -DCMAKE_PREFIX_PATH="$HOME/.local/sdk" -DENABLE_TESTS=ON
+cmake --build build
+./build/cppllmcoder --mcp-stdio repo=/opt/bin/repo-server \
+    --mcp-stdio docs=/opt/bin/docs-server
+```
+
+To build without an installed MCP SDK, use CMake 3.25+ with
+`-DENABLE_MCP=ON -DFETCH_MCP=ON` in place of the SDK prefix. This uses
+FetchContent to build a pinned [libmcp-cxx](https://github.com/Fabio3rs/libmcp-cxx)
+revision. Initialize the project's Git submodules before configuring with
+`git submodule update --init`. GitHub Actions tests both this configuration
+and `-DENABLE_MCP=OFF` with GCC 14 and sanitizers.
+
+The CLI starts these processes at startup with the current environment and
+no extra arguments. Use an absolute path and a unique ASCII identifier for
+each server. The names `list`, `array` and `null` are reserved. Discovery runs
+once at startup. A failed connection or discovery stops startup. Remote calls
+use the agent's consent and logging hooks and have a 30-second timeout.
+
+```lua
+local catalog = assert(mcp.list())
+local schema = catalog.repo.status.inputSchema
+local result, err = mcp.repo.status({path = "."})
+if not result then return nil, err end
+return result.structuredContent or result.content
+```
+
+Use `mcp.docs["search.v2"]({query = "Lua"})` for names containing punctuation.
+The SDK handles JSON-RPC on the wire. Lua tables with string keys map to
+objects, including `{}`. Dense sequences start at index 1. Use `mcp.array()`
+for an empty array and `mcp.null` for explicit nulls. Mixed keys, sparse
+arrays, cycles and non-finite numbers produce errors.
 
 ## 3. Persistent Brain
 
