@@ -1,6 +1,7 @@
 #pragma once
 #include "agent_driver.hpp"
 #include "cockpit_state.hpp"
+#include <map>
 #include <span>
 
 namespace cockpit {
@@ -12,6 +13,7 @@ struct Model {
         diff_entries, log_entries;
     std::vector<LogLine> merged_logs;
     bool multiline = false;
+    bool mcp_busy = false;
 
     void initialize();
     void applyDatabase(DatabaseUpdate update);
@@ -23,7 +25,11 @@ struct Model {
     void reloadDiff();
     void rebuildLogs();
 
-  private:
     void rebuildTools();
+#ifdef CPPLLMCODER_MCP
+    int selected_mcp = 0;
+    std::vector<std::string> mcp_entries, mcp_names;
+    void rebuildMcp(const std::map<std::string, std::string> &servers);
+#endif
 };
 } // namespace cockpit

@@ -13,7 +13,8 @@ struct Options {
     int max_iterations = 100;
     std::string db_path = ".cppllmcoder/brain.db";
     std::string workdir = ".";
-    std::map<std::string, std::string> mcp_stdio;
+    bool workdir_explicit = false;
+    std::map<std::string, std::string> mcp_servers;
     std::string model = "qwen2.5-coder:7b";
     std::string model_version;
     std::string endpoint = "http://localhost:11434/v1/";

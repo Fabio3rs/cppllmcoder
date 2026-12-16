@@ -1,6 +1,13 @@
 #include "tool_registry.hpp"
 
+#include <nlohmann/json.hpp>
 #include <unordered_set>
+
+void DefaultToolRegistry::removeToolsWithPrefix(std::string_view prefix) {
+    std::erase_if(tools_, [prefix](const auto &entry) {
+        return entry.first.starts_with(prefix);
+    });
+}
 
 void DefaultToolRegistry::registerTool(std::shared_ptr<ITool> tool) {
     if (!tool) {
@@ -169,7 +176,36 @@ std::string DefaultToolRegistry::to_lower(std::string_view in) {
     return out;
 }
 
+namespace {
+std::string luaKey(const std::string &key, bool member) {
+    constexpr std::string_view keywords =
+        " and break do else elseif end false for function goto if in local nil "
+        "not or repeat return then true until while ";
+    if (!key.empty() &&
+        !std::isdigit(static_cast<unsigned char>(key.front())) &&
+        key.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUV"
+                              "WXYZ0123456789_") == key.npos &&
+        !keywords.contains(" " + key + " "))
+        return member ? "." + key : key;
+    return "[" + nlohmann::json(key).dump() + "]";
+}
+} // namespace
+
 std::string DefaultToolRegistry::build_signature(const ToolMetadata &meta) {
+    if (meta.name.starts_with("mcp.") && meta.name != "mcp.list") {
+        const auto dot = meta.name.find('.', 4);
+        if (dot != meta.name.npos) {
+            std::string sig = "m" + luaKey(meta.name.substr(4, dot - 4), true) +
+                              luaKey(meta.name.substr(dot + 1), true) + "{";
+            for (const auto &arg : meta.arguments) {
+                if (sig.back() != '{')
+                    sig += ",";
+                sig += luaKey(arg.name, false) + (arg.required ? ":" : "?:") +
+                       arg.type;
+            }
+            return sig + "} -> " + meta.returns;
+        }
+    }
     std::string sig = meta.name + "(";
     bool first = true;
     for (const auto &arg : meta.arguments) {

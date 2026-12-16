@@ -13,6 +13,7 @@
 // Concrete registry used by the Agent/LuaContext wiring
 class DefaultToolRegistry : public ToolRegistry {
   public:
+    void removeToolsWithPrefix(std::string_view prefix);
     void registerTool(std::shared_ptr<ITool> tool) override;
     std::shared_ptr<ITool> findTool(std::string_view name) const override;
     std::vector<ToolMetadata> listMetadata() const override;

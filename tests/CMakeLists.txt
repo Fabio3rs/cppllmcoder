@@ -19,9 +19,12 @@ add_executable(cppllmcoder_tests
 )
 target_compile_definitions(cppllmcoder_tests PRIVATE "CMAKE_SOURCE_DIR=\"${CMAKE_SOURCE_DIR}\"")
 target_link_libraries(cppllmcoder_tests cppllmcoder_lib GTest::GTest GTest::Main)
-target_include_directories(cppllmcoder_tests SYSTEM PRIVATE
-    ${CMAKE_CURRENT_SOURCE_DIR}/vendor/cpp-httplib
-)
+# Use the SDK's httplib consistently across all translation units in HTTP builds.
+if(NOT ENABLE_MCP_HTTP)
+    target_include_directories(cppllmcoder_tests SYSTEM PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/vendor/cpp-httplib
+    )
+endif()
 # Mock server for OpenAI-compatible endpoints (chat, embeddings, models)
 target_sources(cppllmcoder_tests PRIVATE
     mock_openai_server.cpp
@@ -38,6 +41,7 @@ if(ENABLE_MCP)
     target_link_libraries(mock_mcp_server PRIVATE mcp::stdio)
     target_sources(cppllmcoder_tests PRIVATE test_mcp_tools.cpp)
     target_compile_definitions(cppllmcoder_tests PRIVATE
+        MCP_CALCULATOR="$<TARGET_FILE:mcp_calculator>"
         MOCK_MCP_SERVER="$<TARGET_FILE:mock_mcp_server>")
-    add_dependencies(cppllmcoder_tests mock_mcp_server)
+    add_dependencies(cppllmcoder_tests mock_mcp_server mcp_calculator)
 endif()

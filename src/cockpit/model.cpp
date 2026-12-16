@@ -65,6 +65,27 @@ void Model::rebuildTools() {
     clampIndex(state.selected_tool, tool_entries.size());
 }
 
+#ifdef CPPLLMCODER_MCP
+void Model::rebuildMcp(const std::map<std::string, std::string> &servers) {
+    mcp_names.clear();
+    mcp_entries.clear();
+    for (const auto &[alias, endpoint] : servers) {
+        const auto prefix = "mcp." + alias + ".";
+        const auto count =
+            std::ranges::count_if(state.tools, [&](const auto &tool) {
+                return tool.name.starts_with(prefix);
+            });
+        const bool local = endpoint.starts_with('/');
+        mcp_names.push_back(alias);
+        mcp_entries.push_back(
+            alias + (local ? "  stdio  " : "  HTTP  ") + std::to_string(count) +
+            " tools  " +
+            (local ? endpoint : endpoint.substr(0, endpoint.find('?'))));
+    }
+    clampIndex(selected_mcp, mcp_names.size());
+}
+#endif
+
 void Model::reloadDiff() {
     state.diff_hunks = loadDiffFromGit();
     diff_entries.clear();

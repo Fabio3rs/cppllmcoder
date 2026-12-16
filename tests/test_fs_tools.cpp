@@ -2,6 +2,9 @@
 
 #include "fs_tools.hpp"
 #include "lua_context.hpp"
+#ifdef CPPLLMCODER_MCP
+#include "mcp_tools.hpp"
+#endif
 #include "tool_registry.hpp"
 
 #include <chrono>
@@ -150,7 +153,7 @@ TEST(FsTools, LsWithCustomInvokerForwardsArgs) {
     LuaContext lua;
     auto forwarding_invoker =
         [](const ToolMetadata &meta, const ITool &tool, sol::variadic_args va,
-           sol::this_state s) -> std::expected<sol::object, std::string> {
+           sol::this_state s) -> ToolResult {
         (void)meta;
         return tool.invoke(va, s);
     };
@@ -174,7 +177,7 @@ TEST(FsTools, LsWithInvokerThatBuildsPreview) {
     LuaContext lua;
     auto invoker =
         [](const ToolMetadata &meta, const ITool &tool, sol::variadic_args va,
-           sol::this_state s) -> std::expected<sol::object, std::string> {
+           sol::this_state s) -> ToolResult {
         (void)meta;
         // Mimic Agent's preview step (stack must remain balanced)
         auto preview = LuaContext::luaVariadicToJson(va, s);
@@ -195,3 +198,60 @@ TEST(FsTools, LsWithInvokerThatBuildsPreview) {
 }
 
 } // namespace
+
+#ifdef CPPLLMCODER_MCP
+TEST(FsTools, ComposeReadOnlyCallsWithMcpAndRecover) {
+    DefaultToolRegistry registry;
+    registerFilesystemTools(registry, CMAKE_SOURCE_DIR, 16);
+    registerMcpTools(registry,
+                     {{"calc", MCP_CALCULATOR}, {"demo", MOCK_MCP_SERVER}});
+    LuaContext lua;
+    std::vector<std::string> remote;
+    lua.bindTools(registry,
+                  [&](const ToolMetadata &meta, const ITool &tool,
+                      sol::variadic_args args, sol::this_state state) {
+                      if (meta.name.starts_with("mcp."))
+                          remote.push_back(meta.name);
+                      return tool.invoke(args, state);
+                  });
+    auto result = lua.execute(R"lua(
+        local c = mcp.calc("a","b")
+        local f = fs()
+        assert(not f.write and not fs.write and not tools.fs.write)
+        local path = "CMakeLists.txt"
+        local missing = path.."/missing"
+        local r,e = mcp(function(m,files)
+            return m.calc.add{a=files.size(missing), b=1}
+        end)
+        assert(r == nil and e.kind=="filesystem" and e.tool=="fs.size")
+        local ok,again = pcall(mcp().demo.echo,{nested={e}})
+        assert(not ok and rawequal(e,again))
+        assert(type(fs.read(missing))=="string")
+        local _,outside = pcall(f.read,"../outside")
+        assert(outside.kind=="filesystem" and outside.tool=="fs.read")
+        local found = false
+        for _,entry in ipairs(f:ls(".")) do
+            if entry.relpath == path then found = true end
+        end
+        assert(found)
+        local limit = c:divide(16,2)
+        local part = f:read{path=path, max_bytes=limit}
+        assert(part.bytes_read==8 and part.data=="cmake_mi")
+        local echo = mcp().demo:echo{data=part.data}
+        assert(echo.data == part.data)
+        for _,bad in ipairs({1.5, -1, math.huge, 1e30, "8", false}) do
+            local success,err = pcall(f.read,{path=path,max_bytes=bad})
+            assert(not success and err.message:find("max_bytes"))
+            success,err = pcall(f.read,path,0,bad)
+            assert(not success and err.message:find("max_bytes"))
+        end
+        local tail = f.read(path,limit,100)
+        assert(tail.bytes_read == 16)
+        return c:add{a=#echo.data,b=tail.bytes_read}
+    )lua");
+    ASSERT_TRUE(result) << result.error();
+    EXPECT_EQ(*result, "24.0");
+    EXPECT_EQ(remote, (std::vector<std::string>{
+                          "mcp.calc.divide", "mcp.demo.echo", "mcp.calc.add"}));
+}
+#endif

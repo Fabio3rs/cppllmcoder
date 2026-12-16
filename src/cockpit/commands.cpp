@@ -47,6 +47,17 @@ void Commands::submit() {
         cockpit.selected_tab = 3;
         cockpit.current_action = "Diff tab";
         model.reloadDiff();
+    } else if (submitted == "/mcp" || submitted.starts_with("/mcp ")) {
+#ifdef CPPLLMCODER_MCP
+        cockpit.selected_tab = 7;
+        if (submitted == "/mcp" || submitted == "/mcp list") {
+            cockpit.current_action = "MCP servers";
+        } else if (!start_mcp || !start_mcp(submitted.substr(5))) {
+            cockpit.input_value = submitted;
+        }
+#else
+        cockpit.current_action = "Rebuild with ENABLE_MCP=ON";
+#endif
     } else if (submitted == "/tools") {
         cockpit.selected_tab = 4;
         cockpit.current_action = "Tools tab";

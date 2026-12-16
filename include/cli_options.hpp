@@ -11,33 +11,87 @@
 
 namespace app {
 
+#ifdef CPPLLMCODER_MCP
+inline void addMcpServer(Options &cfg, std::string_view val, bool http) {
+    const auto eq = val.find('=');
+    const auto name = val.substr(0, eq);
+    constexpr std::string_view letters =
+        "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_";
+    if (eq == val.npos || name.empty() || !letters.contains(name.front()) ||
+        name.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTU"
+                               "VWXYZ_0123456789") != name.npos ||
+        name == "list" || name == "array" || name == "null")
+        throw std::invalid_argument(
+            "Nome de servidor MCP inválido ou reservado");
+
+    const auto endpoint = val.substr(eq + 1);
+    if (http) {
+        const auto start = endpoint.starts_with("https://") ? 8u : 7u;
+        if ((!endpoint.starts_with("http://") &&
+             !endpoint.starts_with("https://")) ||
+            endpoint.size() <= start ||
+            endpoint.find_first_of("/?:", start) == start ||
+            endpoint.find_first_of("@", start) <
+                endpoint.find_first_of("/?", start) ||
+            endpoint.find_first_of(" #\\\t\r\n") != endpoint.npos)
+            throw std::invalid_argument(
+                "Use --mcp-http nome=http://host:porta/mcp");
+    } else if (!endpoint.starts_with('/')) {
+        throw std::invalid_argument("Use --mcp-stdio nome=/caminho/absoluto");
+    }
+    if (!cfg.mcp_servers.emplace(name, endpoint).second)
+        throw std::invalid_argument("Nome de servidor MCP duplicado");
+}
+
+inline constexpr cli::OptionSpec<Options> kMcpStdioOption{
+    .long_name = "mcp-stdio",
+    .short_name = '\0',
+    .takes_value = true,
+    .value_name = "<nome=/path>",
+    .help = "Habilita um servidor MCP via stdio.",
+    .long_help = "Repita nome=/caminho/absoluto para cada executável "
+                 "confiável, sem argumentos.",
+    .allowed_values = {},
+    .apply = [](Options &cfg, std::string_view val) {
+        addMcpServer(cfg, val, false);
+    }};
+#ifdef CPPLLMCODER_MCP_HTTP
+inline constexpr cli::OptionSpec<Options> kMcpHttpOption{
+    .long_name = "mcp-http",
+    .short_name = '\0',
+    .takes_value = true,
+    .value_name = "<nome=URL>",
+    .help = "Habilita um servidor MCP via Streamable HTTP.",
+    .long_help = "Repita nome=http://host:porta/mcp para cada servidor.",
+    .allowed_values = {},
+    .apply = [](Options &cfg, std::string_view val) {
+        addMcpServer(cfg, val, true);
+    }};
+#endif
+#endif
+
+inline constexpr cli::OptionSpec<Options> kWorkdirOption{
+    .long_name = "workdir",
+    .short_name = 'w',
+    .takes_value = true,
+    .value_name = "<dir>",
+    .help = "Diretório de análise.",
+    .long_help = "O diretório raiz onde o agente terá permissão para ler e "
+                 "listar arquivos via FS tools.",
+    .allowed_values = {},
+    .apply =
+        [](Options &cfg, std::string_view val) {
+            cfg.workdir = std::string(val);
+            cfg.workdir_explicit = true;
+        },
+    .required = false};
 
 inline constexpr auto OPTION_SPECS = std::to_array<cli::OptionSpec<Options>>({
 #ifdef CPPLLMCODER_MCP
-    {
-        .long_name = "mcp-stdio",
-        .short_name = '\0',
-        .takes_value = true,
-        .value_name = "<nome=/path>",
-        .help = "Habilita um servidor MCP via stdio.",
-        .long_help = "Repita nome=/caminho/absoluto para cada executável confiável, sem argumentos.",
-        .allowed_values = {},
-        .apply = [](Options &cfg, std::string_view val) {
-            const auto eq = val.find('=');
-            const auto name = val.substr(0, eq);
-            constexpr std::string_view letters =
-                "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_";
-            if (eq == val.npos || name.empty() || !letters.contains(name.front()) ||
-                name.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_0123456789") != name.npos ||
-                name == "list" || name == "array" || name == "null" ||
-                !val.substr(eq + 1).starts_with('/')) {
-                throw std::invalid_argument("Use --mcp-stdio nome=/caminho/absoluto (list, array e null são reservados)");
-            }
-            if (!cfg.mcp_stdio.emplace(name, val.substr(eq + 1)).second)
-                throw std::invalid_argument("Nome de servidor MCP duplicado");
-        },
-        .required = false
-    },
+    kMcpStdioOption,
+#ifdef CPPLLMCODER_MCP_HTTP
+    kMcpHttpOption,
+#endif
 #endif
     {
         .long_name = "verbose",
@@ -61,17 +115,7 @@ inline constexpr auto OPTION_SPECS = std::to_array<cli::OptionSpec<Options>>({
         .apply = [](Options &cfg, std::string_view val) { cfg.db_path = std::string(val); },
         .required = false
     },
-    {
-        .long_name = "workdir",
-        .short_name = 'w',
-        .takes_value = true,
-        .value_name = "<dir>",
-        .help = "Diretório de análise.",
-        .long_help = "O diretório raiz onde o agente terá permissão para ler e listar arquivos via FS tools.",
-        .allowed_values = {},
-        .apply = [](Options &cfg, std::string_view val) { cfg.workdir = std::string(val); },
-        .required = false
-    },
+    kWorkdirOption,
     {
         .long_name = "model",
         .short_name = 'm',

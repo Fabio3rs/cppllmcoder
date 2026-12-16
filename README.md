@@ -190,6 +190,50 @@ prompt. The interface retains up to 512 chat items and 1,000 local log entries.
 SQLite keeps the persisted session history. Restoring a session counts tokens
 across the entire session.
 
+### Lua session checkpoints
+
+Each agent reuses its Lua VM across turns. Globals survive between blocks.
+Use `local` for temporary values. The agent checkpoints the user globals
+in `lua_snapshots` in the session database after each block, including
+mutations made before an error. One row holds the latest checkpoint for
+each session. The standalone `mcp_lua` runner remains ephemeral.
+
+```lua
+-- First block
+local count = 0
+function nextId()
+    count = count + 1
+    return count
+end
+return nextId()  -- 1
+```
+
+After `./build/cppllmcoder --restore-session SESSION_ID` with the same database,
+`return nextId()` returns 2. Restoration decodes the saved graph without
+replaying scripts. It preserves table identity, cycles, metatables, binary
+strings, Lua functions and their shared upvalues. With MCP enabled, saved
+tool references resolve by alias and tool name. Configure the alias at
+startup or add it later in the cockpit. Tools use the current connections
+and consent policy.
+
+The checkpoint covers Lua values reachable from user globals at block
+boundaries. It excludes active execution stacks, external processes, open
+connections and native library internals. Unregistered native functions
+and opaque userdata cannot be serialized. The current limits are 16 MiB
+of encoded state and 128 levels of nesting. A save failure logs a warning
+and leaves the previous checkpoint intact. Older sessions without a
+checkpoint can still restore their message history.
+
+**Only restore trusted local databases.** Checkpoints contain Lua bytecode
+and require a compatible Lua build. The format marker and checksum detect
+incompatibility and accidental corruption. They do not authenticate a
+database. If decoding fails, the history is available with a fresh VM.
+When a session has history but no usable checkpoint, the agent saves a
+system message marking where the Lua VM was reset. The cockpit and the
+model see this marker. Reopening the same session without intervening
+messages reuses the last marker. Successful restores only annotate the
+live system prompt.
+
 ## 2. Tool-Calling Language
 
 **Technology:** Lua 5.4 + Sol3
@@ -213,9 +257,23 @@ Why Lua:
 * excellent C++ interoperability through Sol3
 * much lower ceremony than schemas with deeply nested JSON
 
-Tools exchange native Lua values inside a script. The agent converts the final
-return value to text for the conversation and uses JSON for structured logs.
-An explicit `return nil, "message"` reports a failed script.
+Tools exchange native Lua values inside a script. The agent and `mcp_lua`
+convert the block's return values to text at the end of execution.
+A single string stays plain text. Other single values use JSON. Multiple
+values become a JSON array in order, including intermediate and trailing
+`nil` values as `null`. Returning no values keeps the completion message.
+
+| Lua | Output |
+| --- | --- |
+| `return "ok", 42, nil` | `["ok",42,null]` |
+| `return pcall(function() return 42 end)` | `[true,42]` |
+| `return false, "reason"` | `[false,"reason"]` |
+
+Exactly two values of the form `nil, "message"` or `nil, err` with a
+binding-generated error report script failure. A caught failure returned
+directly from `pcall` is a successful script returning `[false, error]`.
+Use `error(err)` to propagate it. Lua expands multiple results only in
+the final position of a return list. Parenthesizing a call keeps one value.
 
 ### Named MCP servers
 
@@ -239,9 +297,40 @@ and `-DENABLE_MCP=OFF` with GCC 14 and sanitizers.
 
 The CLI starts these processes at startup with the current environment and
 no extra arguments. Use an absolute path and a unique ASCII identifier for
-each server. The names `list`, `array` and `null` are reserved. Discovery runs
-once at startup. A failed connection or discovery stops startup. Remote calls
-use the agent's consent and logging hooks and have a 30-second timeout.
+each server. The names `list`, `array` and `null` are reserved. A failed
+connection or discovery for a CLI server stops startup. Remote calls use
+the agent's consent and logging hooks and have a 30-second timeout.
+
+#### Managing servers in the cockpit
+
+Start with an empty catalog or supply servers on the command line. Open
+the **MCP** tab with `/mcp`. It shows aliases, transports, tool counts and
+endpoints with HTTP queries hidden. Buttons prepare a command in the
+composer. Edit it and press Enter to confirm. You can also type directly.
+
+```text
+/mcp list
+/mcp add calc=/opt/bin/mcp_calculator
+/mcp restart calc
+/mcp update calc=http://127.0.0.1:8080/mcp
+/mcp delete calc
+```
+
+Only the operator can run these local commands. Listing stays available
+during turns. Changes run between turns and block new turns until complete.
+A busy cockpit keeps the command in the composer for manual resubmission.
+HTTP requires `ENABLE_MCP_HTTP=ON`. Restart starts a new stdio child or
+reconnects the HTTP client. The remote HTTP service keeps running.
+
+Update and restart discover the replacement before releasing the old
+client. A failed connection or discovery leaves the current server intact.
+The tool list, model prompt and Lua bindings refresh together. Saved
+functions follow the alias, including after deletion and re-adding it.
+Use a new alias for unrelated services to avoid redirecting existing code.
+Changes last for the running process. Restoring a session never launches
+executables from its Lua checkpoint.
+
+#### Calling tools from Lua
 
 ```lua
 local catalog = assert(mcp.list())
@@ -256,6 +345,182 @@ The SDK handles JSON-RPC on the wire. Lua tables with string keys map to
 objects, including `{}`. Dense sequences start at index 1. Use `mcp.array()`
 for an empty array and `mcp.null` for explicit nulls. Mixed keys, sparse
 arrays, cycles and non-finite numbers produce errors.
+
+### Compact Lua calls and error handling
+
+Call `mcp()` to use named arguments and receive native Lua results. The
+agent prompt shows compact signatures derived from discovered schemas.
+For a group of tools with the same argument names, specify their order
+once with `mcp.calc("a", "b")`. The order is explicit because JSON object
+properties have no positional contract.
+
+```lua
+local m = mcp()
+local calc = mcp.calc("a", "b")
+local total = m.calc.multiply{a=3, b=14}
+return calc.divide(total, 2)
+```
+
+Compact calls return `structuredContent` when present. A single `value`
+field is unwrapped only when the output schema declares it as the only
+property and its type is scalar. This preserves `false`, `mcp.null` and
+objects such as `{value=42, unit="kg"}`. When structured content is absent,
+one text block becomes a string and other content stays a list of blocks.
+Use `mcp.calc.divide{a=42,b=2}` for the full response or `nil, message`.
+
+Compact calls raise Lua errors. Use `pcall` to recover in the same block
+or `xpcall` to transform an error. Wrap the entire expression in a function
+when you need to catch lookup errors and nested calls as well.
+
+`mcp(function(m) ... end)` sets a recovery point for a whole composition.
+The first compact MCP failure exits the callback with `nil, err`. Normal
+returns preserve all values, including `false`. Ordinary Lua errors propagate.
+Here a zero divisor prevents the outer `add` call from running.
+
+```lua
+local calc = mcp.calc("a", "b")
+local function compute(n)
+    return mcp(function()
+        return calc.add(1, calc.divide(84, n))
+    end)
+end
+return compute(0)
+```
+
+Compact wrappers also recognize a previously caught error passed as
+a positional argument or inside a named argument table. They raise the same object
+before invoking the next tool. For example, after
+`local _,err = compute(0)`, `calc.add(1,err)` propagates the division
+error without calling `add`. An ordinary table with the same fields is data.
+The raw API continues to return a string on failure.
+
+Prefer one recovery point around the entire chain. Lua expands multiple
+return values only in certain positions. For example, `calc.add(1,compute(0))`
+receives both `nil` and the error, while `calc.add(compute(0),1)` receives
+only `nil` from the nested call. Keep the error explicitly when using a
+nested recovery point. Earlier side effects and argument expressions
+evaluated before entering a wrapper cannot be undone.
+
+For general Lua error handling, catch the failure with `pcall`.
+
+```lua
+local ok, result = pcall(function()
+    return mcp().calc.divide{a=84, b=0}
+end)
+if ok then return result end
+if result.kind == "tool" and result.code == "division_by_zero" then
+    return mcp().calc.divide{a=84, b=2}
+end
+error(result)
+```
+
+| Error field | Meaning |
+| --- | --- |
+| `kind` | SDK category such as `tool`, `rpc`, `transport`, `timeout` or `protocol`, or a local failure such as `arguments`, `consent`, `unknown_server`, `unknown_tool` or `invocation` |
+| `tool` | Qualified tool or server name |
+| `message` | Human-readable diagnostic, also available via `tostring(result)` |
+| `code` | Optional domain code, JSON-RPC error number or HTTP status supplied by the SDK |
+| `path` | Optional field path reported by the SDK |
+| `data` | Optional domain details or SDK error data. `data_omitted` indicates a Lua conversion limit. |
+
+An uncaught error stops the block with a traceback. Returning `nil, result`
+with a structured error reports failure as JSON. Returning the error table
+alone treats it as a normal result. The runtime does not retry calls or
+roll back earlier actions. Startup and discovery failures occur before Lua runs.
+
+### Run a single Lua turn locally
+
+With `ENABLE_MCP=ON`, build and run the calculator from the repository root.
+After replacing an installed SDK, use a clean build to avoid mixing old
+client objects with a new library.
+
+```sh
+cmake --build build --target mcp_lua
+./build/mcp_lua --stats < examples/calculator.lua
+./build/mcp_lua --stats < examples/recover.lua
+./build/mcp_lua --stats < examples/compose.lua
+./build/mcp_lua --stats --workdir examples < examples/files.lua
+```
+
+`mcp_lua` reads plain Lua or one `<code>...</code>` block from stdin and
+executes it once using the agent's Lua bindings. It starts the sibling
+`mcp_calculator` as `mcp.calc` by default. Explicit MCP server options
+replace that default. Use trusted scripts and servers only. The runner
+calls tools directly without an LLM, consent prompts or session logging.
+
+### Compose filesystem reads with MCP
+
+The standalone runner exposes `fs.ls`, `fs.size` and `fs.read` only when
+given `--workdir DIR` or `-w DIR`. Paths resolve within that directory.
+The runner reports local filesystem operations separately as `fs_calls`.
+The directory limits the built-in tools. External servers have their own
+access and receive any data the script passes to them.
+
+With MCP enabled, `fs()` provides the read tools with structured errors.
+It is also the second argument of the composition callback. A failed
+read stops the callback before a dependent remote call can run.
+The existing `fs.read(...)` interface keeps its string error behavior.
+
+```lua
+return mcp(function(m, files)
+    local limit = m.calc.divide{a=16, b=2}
+    local chunk = files.read{path="calculator.lua", max_bytes=limit}
+    return m.calc.add{a=chunk.bytes_read, b=files.size("files.lua")}
+end)
+```
+
+Exact integers such as `8.0` are accepted for byte offsets and limits.
+Fractional and out-of-range values produce an error. The read cap still applies.
+
+### Chain two calculator servers
+
+This example starts two calculator processes. Lua sends each square to
+the second server and carries the running sum into the next iteration.
+
+```sh
+./build/mcp_lua --stats \
+    --mcp-stdio sq="$PWD/build/mcp_calculator" \
+    --mcp-stdio sum="$PWD/build/mcp_calculator" < examples/sum_squares.lua
+```
+
+The 200 sequential tool calls return one final sum, `338350.0`. The
+`--stats` option writes the trimmed Lua byte count, attempted tool calls
+and elapsed script time to stderr. Startup, discovery and local
+`mcp.list()` calls are excluded from the call count.
+
+See the [token benchmark](benchmarks/README.md) to compare Lua blocks with
+JSON calls and intermediate results using two tiktoken vocabularies.
+
+### Streamable HTTP
+
+Enable `ENABLE_MCP_HTTP` to use both transports. The installed libmcp-cxx
+must have been built with `MCP_ENABLE_HTTP=ON` and export `mcp::http`.
+Alternatively, configure with `-DFETCH_MCP=ON` to build the pinned SDK.
+
+```sh
+cmake -S . -B build -DENABLE_MCP_HTTP=ON -DENABLE_TESTS=ON \
+    -Dmcp_cpp_DIR="$HOME/.local/sdk/lib/cmake/mcp_cpp"
+cmake --build build --target mcp_lua cppllmcoder
+./build/mcp_calculator --http 8080
+```
+
+The demo binds only to IPv4 loopback. Port `0` selects an available port
+and prints the endpoint to stderr. In another terminal, run the same Lua
+script with HTTP for multiplication and stdio for addition.
+
+```sh
+./build/mcp_lua --stats \
+    --mcp-http sq=http://127.0.0.1:8080/mcp \
+    --mcp-stdio sum="$PWD/build/mcp_calculator" < examples/sum_squares.lua
+./build/cppllmcoder --mcp-http calc=http://127.0.0.1:8080/mcp
+```
+
+Aliases must be unique across both transports. URLs without a path use
+`/mcp`. Both transports use the SDK's `initialize` handshake and share
+the Lua API, discovery and agent consent hooks. HTTP servers are managed
+externally. The client reuses the connection and closes the MCP session
+on shutdown. HTTPS requires a TLS-enabled SDK. The CLI does not configure
+authentication headers or OAuth.
 
 ## 3. Persistent Brain
 

@@ -14,6 +14,7 @@ struct Commands {
 
     IAgentDriver &driver;
     std::function<bool()> stop_turn;
+    std::function<bool(const std::string &)> start_mcp = {};
 
     void discardExpiredApprovals();
     void submit();

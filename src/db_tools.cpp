@@ -57,7 +57,7 @@ class DbHeadTool final : public ITool {
             .always_show_in_prompt = true};
     }
 
-    std::expected<sol::object, std::string>
+    ToolResult
     invoke(sol::variadic_args va, sol::this_state s) const override {
         sol::state_view lua(s);
         auto parsed = parse_pos_or_table<Args>(

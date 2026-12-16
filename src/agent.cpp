@@ -100,7 +100,7 @@ Agent::Agent(const app::Options &opts, std::shared_ptr<ToolRegistry> tools,
             [this](
                 const ToolMetadata &meta, const ITool &tool,
                 sol::variadic_args va,
-                sol::this_state s) -> std::expected<sol::object, std::string> {
+                sol::this_state s) -> ToolResult {
             // Opcional: geramos uma prévia em JSON só para consent/log.
             auto preview = LuaContext::luaVariadicToJson(va, s).value_or(
                 std::string{"<lua-args>"});
@@ -123,7 +123,8 @@ Agent::Agent(const app::Options &opts, std::shared_ptr<ToolRegistry> tools,
                     consent_end - consent_start);
             if (decision.action == ToolDecisionKind::Deny ||
                 decision.action == ToolDecisionKind::AbortConversation) {
-                return std::unexpected("denied by consent provider");
+                return std::unexpected(
+                    ToolFailure("denied by consent provider", "consent"));
             }
             // Se o provedor ajustou os argumentos, tentamos interpretá-los
             // como JSON e re-hidratar para Lua? Por ora, priorizamos
@@ -166,7 +167,7 @@ Agent::Agent(const app::Options &opts, std::shared_ptr<ToolRegistry> tools,
                     summary = std::string(utf8::prefix_by_bytes(summary, 200));
                 }
             } else {
-                summary = result.error();
+                summary = result.error().message;
             }
 
             if (brain_store) {
@@ -182,9 +183,53 @@ Agent::Agent(const app::Options &opts, std::shared_ptr<ToolRegistry> tools,
         };
         luaContext.bindTools(*tool_registry, toolInvocationHandler);
     }
+
+    // Reconnect tools before decoding globals that refer to them.
+    const auto previous = options.restore_history
+                              ? brain_store->loadLuaSnapshot(session_info.id)
+                              : std::nullopt;
+    const auto restored = luaContext.enableSnapshots(
+        [this](std::string_view state) {
+            brain_store->saveLuaSnapshot(session_info.id, state);
+        },
+        previous);
+    if (!restored)
+        std::fprintf(stderr, "[agent] Lua snapshot unavailable: %s\n",
+                     restored.error().c_str());
+    if (options.restore_history && !history.empty()) {
+        if (tool_registry && tool_registry->findTool("mcp.list"))
+            refreshToolPrompt();
+        if (previous && restored) {
+            if (history.front().role == MessageRole::System)
+                messages_cache.front()["content"].get_ref<std::string &>() +=
+                    "\nLua globals restored from the latest saved checkpoint.";
+        } else if (history.back().role != MessageRole::System ||
+                   history.back().content != kLuaResetNotice) {
+            // Reopening at the same conversation boundary is idempotent.
+            const auto now = time_utils::to_iso8601_ms(time_utils::now_system());
+            add_to_history(Message{.id = 0,
+                                   .role = MessageRole::System,
+                                   .content = std::string(kLuaResetNotice),
+                                   .session_id = session_info.id,
+                                   .created_at = now,
+                                   .updated_at = now,
+                                   .duration = std::chrono::milliseconds{0},
+                                   .token_count = 0});
+        }
+    }
 }
 
 Agent::~Agent() = default;
+
+void Agent::refreshToolPrompt() {
+    if (!prompt_manager || history.empty() ||
+        history.front().role != MessageRole::System)
+        return;
+    auto prompt = prompt_manager->buildSystemPrompt(*this);
+    if (history.front().id)
+        prompt += std::format("\n<id>{}</id>\n",history.front().id);
+    messages_cache.front()["content"] = std::move(prompt);
+}
 
 std::string Agent::run_step(std::string_view input, IAgentDriver &driver,
                             openai::OpenAI &openai_client) {

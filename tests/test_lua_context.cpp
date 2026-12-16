@@ -1,6 +1,7 @@
 #include "lua_context.hpp"
 #include "tool_registry.hpp"
 #include <gtest/gtest.h>
+#include <nlohmann/json.hpp>
 #include <stdexcept>
 
 class EchoTool : public ITool {
@@ -18,7 +19,7 @@ class EchoTool : public ITool {
         };
     }
 
-    std::expected<sol::object, std::string>
+    ToolResult
     invoke(sol::variadic_args va, sol::this_state s) const override {
         sol::state_view lua(s);
         if (va.size() == 1 && va[0].is<sol::table>()) {
@@ -80,7 +81,7 @@ TEST(LuaContextBinding, ToolErrorPropagatesAsString) {
                 .always_show_in_prompt = false,
             };
         }
-        std::expected<sol::object, std::string>
+        ToolResult
         invoke(sol::variadic_args, sol::this_state) const override {
             return std::unexpected("boom");
         }
@@ -130,7 +131,7 @@ TEST(LuaContextBinding, ToolThrowIsCaught) {
                     .is_sensitive = false,
                     .always_show_in_prompt = false};
         }
-        std::expected<sol::object, std::string>
+        ToolResult
         invoke(sol::variadic_args, sol::this_state) const override {
             throw std::runtime_error("kaboom");
         }
@@ -157,7 +158,47 @@ TEST(LuaContextSandbox, BlocksDofile) {
     )lua");
 
     ASSERT_TRUE(res.has_value());
-    EXPECT_EQ(*res, "false");
+    const auto values = nlohmann::json::parse(*res);
+    ASSERT_EQ(values.size(), 2u);
+    EXPECT_EQ(values.at(0), false);
+    EXPECT_NE(values.at(1).get<std::string>().find("dofile"),
+              std::string::npos);
+}
+
+TEST(LuaContextReturnTypes, MultipleResultsKeepOrderAndNilSlots) {
+    LuaContext lua;
+    const auto result = lua.execute(R"lua(
+        local function values() return false,nil,{n=9007199254740993},nil end
+        return "a,b",0,values()
+    )lua");
+    ASSERT_TRUE(result) << result.error();
+    EXPECT_EQ(*result, R"(["a,b",0,false,null,{"n":9007199254740993},null])");
+    EXPECT_EQ(lua.execute("return nil,nil").value(), "[null,null]");
+    EXPECT_EQ(lua.execute("return nil,'text',nil").value(),
+              R"([null,"text",null])");
+    EXPECT_EQ(
+        lua.execute("return pcall(function() return 42,false end)").value(),
+        "[true,42,false]");
+    EXPECT_EQ(lua.execute("return false,'ok'").value(), R"([false,"ok"])");
+}
+
+TEST(LuaContextReturnTypes, PreservesSingleValuesAndExplicitFailure) {
+    LuaContext lua;
+    EXPECT_EQ(lua.execute("return").value(), "Execução concluída com sucesso.");
+    EXPECT_EQ(lua.execute("return 'hello'").value(), "hello");
+    EXPECT_EQ(lua.execute("return nil").value(), "null");
+    EXPECT_EQ(lua.execute("return false").value(), "false");
+    const auto failure = lua.execute("return nil,'bad input'");
+    ASSERT_FALSE(failure);
+    EXPECT_EQ(failure.error(), "bad input");
+}
+
+TEST(LuaContextReturnTypes, RejectsInvalidLaterValuesAndReusesVm) {
+    LuaContext lua;
+    EXPECT_FALSE(lua.execute("return 1,function() end"));
+    EXPECT_FALSE(lua.execute("return true,nil,0/0"));
+    EXPECT_FALSE(lua.execute("local t={}; t.self=t; return 'ok',t"));
+    EXPECT_EQ(lua.execute("return 1,2,3").value(), "[1,2,3]");
 }
 
 TEST(LuaContextReturnTypes, SerializesTables) {
@@ -180,4 +221,38 @@ TEST(LuaContextReturnTypes, PreservesNumbersAndRejectsInvalidTables) {
     EXPECT_FALSE(lua.execute("return 0/0"));
     EXPECT_FALSE(lua.execute("local t={}; t.x=t; return t"));
     EXPECT_EQ(lua.execute("local t={}; return {t,t}").value(), "[{},{}]");
+}
+
+TEST(LuaSnapshots, RestoresLastGraphAndRejectsCorruptData) {
+    std::optional<std::string> snapshot;
+    auto save = [&](std::string_view state) { snapshot = state; };
+    {
+        LuaContext vm;
+        ASSERT_TRUE(vm.enableSnapshots(save, std::nullopt));
+        ASSERT_TRUE(vm.execute(R"lua(
+            remove_me = "old"
+            k = {}
+            v = {[k]=true, [false]=0, [5]="sparse"}
+            setmetatable(v,{__index=function(_,x) return x:upper() end})
+            function factorial(n) return n==0 and 1 or n*factorial(n-1) end
+            native = math.floor
+        )lua"));
+        ASSERT_TRUE(vm.execute("remove_me=nil; saved=false"));
+        ASSERT_TRUE(snapshot);
+    }
+    LuaContext vm;
+    auto restored = vm.enableSnapshots(save, snapshot);
+    ASSERT_TRUE(restored) << restored.error();
+    const auto result = vm.execute(R"lua(
+        assert(remove_me==nil and saved==false and v[k] and v[false]==0)
+        assert(v[5]=="sparse" and v.hello=="HELLO")
+        return factorial(5),native(2.5)
+    )lua");
+    ASSERT_TRUE(result) << result.error();
+    EXPECT_EQ(*result, "[120,2]");
+
+    snapshot->back() ^= 1;
+    LuaContext clean;
+    EXPECT_FALSE(clean.enableSnapshots(save, snapshot));
+    EXPECT_EQ(clean.execute("return v==nil and factorial==nil").value(), "true");
 }

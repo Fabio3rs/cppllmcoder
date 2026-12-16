@@ -116,6 +116,9 @@ struct CockpitState {
 
     std::vector<std::string> tabs = {
         "Chat/Plan", "Tasks", "Pointers", "Diff", "Tools", "Logs", "Review",
+#ifdef CPPLLMCODER_MCP
+        "MCP",
+#endif
     };
 
     std::vector<std::shared_ptr<TaskNode>> root_tasks;

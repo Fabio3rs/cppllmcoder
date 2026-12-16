@@ -20,8 +20,8 @@ RuntimeDefaults buildDefaultRuntime(const app::Options &opts,
                              max_read_bytes);
     }
 #ifdef CPPLLMCODER_MCP
-    if (registry && !opts.mcp_stdio.empty()) {
-        registerMcpTools(*registry, opts.mcp_stdio);
+    if (registry) {
+        registerMcpTools(*registry, opts.mcp_servers);
     }
 #endif
     r.tools = std::move(registry);

@@ -31,6 +31,13 @@ CREATE TABLE IF NOT EXISTS sessions (
     updated_at DATETIME DEFAULT (STRFTIME('%Y-%m-%d %H:%M:%f', 'NOW'))
 );
 
+CREATE TABLE IF NOT EXISTS lua_snapshots (
+    session_id TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,
+    state BLOB NOT NULL,
+    created_at DATETIME DEFAULT (STRFTIME('%Y-%m-%d %H:%M:%f', 'NOW')),
+    updated_at DATETIME DEFAULT (STRFTIME('%Y-%m-%d %H:%M:%f', 'NOW'))
+);
+
 CREATE TABLE IF NOT EXISTS tasks (
     id TEXT PRIMARY KEY,
     parent_task_id TEXT,
@@ -160,6 +167,13 @@ CREATE INDEX IF NOT EXISTS idx_prompt_logs_task_type ON prompt_logs(task_id, pro
 
 // Triggers para manter updated_at automático
 inline constexpr std::string_view kTriggers = R"sql(
+CREATE TRIGGER IF NOT EXISTS trg_lua_snapshots_updated
+AFTER UPDATE OF state ON lua_snapshots
+BEGIN
+    UPDATE lua_snapshots SET updated_at = STRFTIME('%Y-%m-%d %H:%M:%f', 'NOW')
+    WHERE session_id = new.session_id;
+END;
+
 CREATE TRIGGER IF NOT EXISTS trg_sessions_updated
 AFTER UPDATE ON sessions
 BEGIN
@@ -331,6 +345,13 @@ CREATE TABLE IF NOT EXISTS sessions (
     updated_at DATETIME DEFAULT (STRFTIME('%Y-%m-%d %H:%M:%f', 'NOW'))
 );
 
+CREATE TABLE IF NOT EXISTS lua_snapshots (
+    session_id TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,
+    state BLOB NOT NULL,
+    created_at DATETIME DEFAULT (STRFTIME('%Y-%m-%d %H:%M:%f', 'NOW')),
+    updated_at DATETIME DEFAULT (STRFTIME('%Y-%m-%d %H:%M:%f', 'NOW'))
+);
+
 CREATE TABLE IF NOT EXISTS tasks (
     id TEXT PRIMARY KEY,
     parent_task_id TEXT,
@@ -494,6 +515,13 @@ CREATE TRIGGER IF NOT EXISTS trg_tasks_updated
 AFTER UPDATE ON tasks
 BEGIN
     UPDATE tasks SET updated_at = STRFTIME('%Y-%m-%d %H:%M:%f', 'NOW') WHERE id = old.id;
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_lua_snapshots_updated
+AFTER UPDATE OF state ON lua_snapshots
+BEGIN
+    UPDATE lua_snapshots SET updated_at = STRFTIME('%Y-%m-%d %H:%M:%f', 'NOW')
+    WHERE session_id = new.session_id;
 END;
 
 CREATE TRIGGER IF NOT EXISTS trg_sessions_updated

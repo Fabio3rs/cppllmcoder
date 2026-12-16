@@ -127,6 +127,30 @@ std::string BrainStore::ensureSession(const SessionInfo &session) {
     return session.id;
 }
 
+void BrainStore::saveLuaSnapshot(std::string_view session_id,
+                                 std::string_view state) {
+    auto stmt = db_.prepare(R"sql(
+        INSERT INTO lua_snapshots(session_id, state) VALUES (?, ?)
+        ON CONFLICT(session_id) DO UPDATE SET state=excluded.state
+        WHERE state <> excluded.state
+    )sql",
+                            "save Lua snapshot");
+    stmt.bind(1, session_id);
+    check_sqlite_rc(db_.get(), sqlite3_bind_blob64(stmt.get(), 2, state.data(),
+                    state.size(), SQLITE_TRANSIENT), "bind Lua snapshot");
+    stmt.step();
+}
+
+std::optional<std::string> BrainStore::loadLuaSnapshot(std::string_view session_id) const {
+    auto stmt = db_.prepare("SELECT state FROM lua_snapshots WHERE session_id = ?",
+                            "load Lua snapshot");
+    stmt.bind(1, session_id);
+    if (stmt.step() != SQLITE_ROW)
+        return std::nullopt;
+    const auto *data = static_cast<const char *>(sqlite3_column_blob(stmt.get(), 0));
+    return std::string(data ? data : "", static_cast<size_t>(sqlite3_column_bytes(stmt.get(), 0)));
+}
+
 void BrainStore::ensureTool(const ToolMetadata &meta) {
     if (!stmt_insert_tool_.has_value()) {
         stmt_insert_tool_.emplace(db_.prepare(

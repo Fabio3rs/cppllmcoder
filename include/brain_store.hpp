@@ -24,6 +24,8 @@ class BrainStore {
     sqlite3 *raw_db() const { return db_.get(); }
 
     std::string ensureSession(const SessionInfo &session);
+    void saveLuaSnapshot(std::string_view session_id, std::string_view state);
+    std::optional<std::string> loadLuaSnapshot(std::string_view session_id) const;
     void ensureTool(const ToolMetadata &meta);
     int64_t insertMessage(Message &msg);
     int64_t insertMessage(const Message &msg);

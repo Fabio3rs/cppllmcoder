@@ -110,7 +110,7 @@ class FsSizeTool final : public ITool, private FsToolBase {
             .always_show_in_prompt = true};
     }
 
-    std::expected<sol::object, std::string>
+    ToolResult
     invoke(sol::variadic_args va, sol::this_state s) const override {
         sol::state_view lua(s);
         auto args = parse_pos_or_table<Args>(
@@ -170,7 +170,7 @@ class FsReadTool final : public ITool, private FsToolBase {
             .always_show_in_prompt = true};
     }
 
-    std::expected<sol::object, std::string>
+    ToolResult
     invoke(sol::variadic_args va, sol::this_state s) const override {
         sol::state_view lua(s);
         auto parsed = parse_pos_or_table<Args>(
@@ -308,7 +308,7 @@ class FsListTool final : public ITool, private FsToolBase {
             .always_show_in_prompt = true};
     }
 
-    std::expected<sol::object, std::string>
+    ToolResult
     invoke(sol::variadic_args va, sol::this_state s) const override {
         sol::state_view lua(s);
         sol::table direntry_meta = ensureDirEntryMetatable(lua);
@@ -419,6 +419,10 @@ class FsListTool final : public ITool, private FsToolBase {
 };
 
 } // namespace
+
+void prepareFilesystemLua(sol::state_view lua) {
+    (void)ensureDirEntryMetatable(lua);
+}
 
 void registerFilesystemTools(ToolRegistry &registry, const std::string &root,
                              size_t max_read_bytes) {

@@ -6,6 +6,8 @@ std::string DefaultPromptManager::buildSystemPrompt(
     [[maybe_unused]] const Agent &agent) const {
     std::string_view head =
         R"(You are CPP-LLM-CODER. Use one Lua 5.4 block for related calls. Only return what the user needs.
+Lua globals persist across blocks and turns of this live agent. Use local for temporary values. Restoring a session resumes the last available Lua checkpoint.
+Multiple returns become a JSON array. Return nil, "message" to report failure.
 <code>
   local files = fs.ls(".")
   return files[1]

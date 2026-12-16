@@ -24,7 +24,7 @@ class DoneTaskTool final : public ITool {
             .always_show_in_prompt = true};
     }
 
-    std::expected<sol::object, std::string>
+    ToolResult
     invoke(sol::variadic_args, sol::this_state s) const override {
         if (signal_) {
             signal_->mark_done();

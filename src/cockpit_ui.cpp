@@ -2,6 +2,7 @@
 
 #include "cockpit_agent_driver.hpp"
 #include "getenv.hpp"
+#include "mcp_tools.hpp"
 #include "utils/utf8_text.hpp"
 
 #include "cockpit/commands.hpp"
@@ -56,7 +57,8 @@ void initializeSession(CockpitState &cockpit, CockpitAppDeps &deps) {
     if (cfg.restore_history) {
         const auto &restored = agent.get_history();
         for (const auto &msg : restored) {
-            if (msg.role == MessageRole::System) {
+            if (msg.role == MessageRole::System &&
+                msg.content != Agent::kLuaResetNotice) {
                 continue;
             }
             ChatItem item{};
@@ -164,8 +166,16 @@ int runCockpitUi(CockpitAppDeps deps) {
             }
         });
 
+#ifdef CPPLLMCODER_MCP
+    model.rebuildMcp(agent.get_options().mcp_servers);
+    std::optional<std::expected<std::string, std::string>> mcp_result;
+#endif
     std::jthread agent_thread;
     auto start_agent_turn = [&](const std::string &user_msg) {
+        if (model.mcp_busy) {
+            state.current_action = "Wait for the MCP change to finish";
+            return false;
+        }
         if (agent_busy.load(std::memory_order_relaxed)) {
             state.current_action =
                 "Agent busy, wait for current turn to finish.";
@@ -204,20 +214,54 @@ int runCockpitUi(CockpitAppDeps deps) {
     };
     cockpit::Commands commands{model, *deps.consent, start_agent_turn, driver,
                                stop_turn};
+#ifdef CPPLLMCODER_MCP
+    // Both operations own the same worker. Only the UI thread admits work.
+    commands.start_mcp = [&](const std::string &command) {
+        if (agent_busy.load() || model.mcp_busy) {
+            state.current_action =
+                "Busy. MCP changes are allowed between turns only";
+            return false;
+        }
+        if (agent_thread.joinable())
+            agent_thread.join();
+        model.mcp_busy = true;
+        state.current_action = "Updating MCP servers...";
+        agent_thread = std::jthread([&, command] {
+            std::expected<std::string, std::string> result;
+            try {
+                result = manageMcp(agent, command);
+            } catch (const std::exception &ex) {
+                result = std::unexpected(ex.what());
+            }
+            {
+                std::lock_guard lock(event_mutex);
+                mcp_result = std::move(result);
+            }
+            screen.PostEvent(Event::Custom);
+        });
+        return true;
+    };
+#endif
     auto input = cockpit::composer(model, [&] { commands.submit(); });
-    auto root =
-        cockpit::layout(model, input, [&] { return agent_busy.load(); });
+    auto root = cockpit::layout(
+        model, input, [&] { return agent_busy.load() || model.mcp_busy; });
     screen.Loop(CatchEvent(root, [&](Event event) {
         if (event == Event::CtrlC) {
             screen.ExitLoopClosure()();
             return true;
         }
         if (event == Event::Custom) {
+#ifdef CPPLLMCODER_MCP
+            decltype(mcp_result) completed;
+#endif
             std::vector<AgentEvent> drained;
             std::optional<cockpit::DatabaseUpdate> update;
             {
                 std::lock_guard lock(event_mutex);
                 drained.swap(pending_events);
+#ifdef CPPLLMCODER_MCP
+                completed.swap(mcp_result);
+#endif
                 update.swap(pending_update);
                 state.approvals.insert(
                     state.approvals.end(),
@@ -226,6 +270,22 @@ int runCockpitUi(CockpitAppDeps deps) {
                 pending_approvals.clear();
             }
             model.applyEvents(drained);
+#ifdef CPPLLMCODER_MCP
+            if (completed) {
+                model.mcp_busy = false;
+                if (*completed) {
+                    state.tools =
+                        buildToolItemsFromRegistry(*deps.runtime.tools);
+                    model.rebuildTools();
+                    model.rebuildMcp(agent.get_options().mcp_servers);
+                    state.current_action = **completed;
+                } else {
+                    state.current_action = "MCP error: " + completed->error();
+                }
+                model.pushLog(LogKind::MCP, state.current_action);
+                model.rebuildLogs();
+            }
+#endif
             commands.discardExpiredApprovals();
             if (update)
                 model.applyDatabase(std::move(*update));

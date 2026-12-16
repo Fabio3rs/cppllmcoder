@@ -69,18 +69,62 @@ Component contentTabs(Model &model) {
         return window(text(" Review "), vbox(std::move(lines)) | flex);
     });
 
+#ifdef CPPLLMCODER_MCP
+    auto servers =
+        menuTab(" MCP servers ", "No servers. Use /mcp add name=endpoint",
+                model.mcp_entries, model.selected_mcp);
+    auto action = [&model](std::string label, std::string verb) {
+        return Button(label, [&model, verb] {
+            auto &state = model.state;
+            if (!state.input_value.empty()) {
+                state.current_action =
+                    "Clear the composer before preparing a command";
+                return;
+            }
+            std::string alias;
+            if (verb != "add") {
+                if (model.mcp_names.empty()) {
+                    state.current_action = "Select a server first";
+                    return;
+                }
+                alias =
+                    model.mcp_names.at(static_cast<size_t>(model.selected_mcp));
+            }
+            state.input_value =
+                "/mcp " + verb + " " + alias + (verb == "update" ? "=" : "");
+            state.current_action =
+                "Tab to the composer, check the command and press Enter";
+        });
+    };
+    auto controls = Container::Horizontal(
+        {action("Add", "add"), action("Update", "update"),
+         action("Restart", "restart"), action("Delete", "delete")});
+    auto mcp = Renderer(Container::Vertical({servers, controls}), [servers,
+                                                                   controls] {
+        return vbox(
+            {servers->Render() | flex, controls->Render(),
+             text(" /mcp add|update name=/absolute/path or "
+                  "name=http://host/mcp"),
+             text(" /mcp restart|delete name    Enter in composer confirms")});
+    });
+#endif
     return Container::Tab(
-        {chatTab(cockpit),
-         menuTab(" Tasks ", "No tasks yet.", model.task_entries,
-                 cockpit.selected_task),
-         menuTab(" Pointers ", "No pointers yet.", model.pointer_entries,
-                 cockpit.selected_pointer),
-         diff_tab,
-         menuTab(" Tools ", "No tools yet.", model.tool_entries,
-                 cockpit.selected_tool),
-         menuTab(" Logs ", "No logs yet.", model.log_entries,
-                 cockpit.selected_log),
-         review_tab},
+        {
+            chatTab(cockpit),
+            menuTab(" Tasks ", "No tasks yet.", model.task_entries,
+                    cockpit.selected_task),
+            menuTab(" Pointers ", "No pointers yet.", model.pointer_entries,
+                    cockpit.selected_pointer),
+            diff_tab,
+            menuTab(" Tools ", "No tools yet.", model.tool_entries,
+                    cockpit.selected_tool),
+            menuTab(" Logs ", "No logs yet.", model.log_entries,
+                    cockpit.selected_log),
+            review_tab,
+#ifdef CPPLLMCODER_MCP
+            mcp,
+#endif
+        },
         &cockpit.selected_tab);
 }
 

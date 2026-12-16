@@ -7,6 +7,7 @@
 #include <memory>
 #include <sol/sol.hpp>
 #include <string>
+#include <utility>
 #include <vector>
 
 struct ToolArgumentMeta {
@@ -27,6 +28,7 @@ struct ToolMetadata {
     std::vector<std::string> danger_tags{}; // Palavras-chave de risco
     bool is_sensitive = false; // Indica se exige consentimento explícito
     bool always_show_in_prompt = false; // Força inclusão no prompt
+    bool unwrap_scalar = false; // MCP output schema declares one scalar value.
 };
 
 struct ToolDocView {
@@ -78,12 +80,24 @@ class IToolConsentProvider {
     virtual ToolDecision requestToolUse(const ToolInvocationContext &ctx) = 0;
 };
 
+struct ToolFailure {
+    std::string message;
+    std::string kind;
+    sol::table details;
+
+    ToolFailure(std::string text, std::string category = "invocation")
+        : message(std::move(text)), kind(std::move(category)) {}
+    ToolFailure(const char *text) : ToolFailure(std::string(text)) {}
+};
+
+using ToolResult = std::expected<sol::object, ToolFailure>;
+
 class ITool {
   public:
     virtual ~ITool() = default;
     virtual ToolMetadata describe() const = 0;
 
-    virtual std::expected<sol::object, std::string>
+    virtual ToolResult
     invoke(sol::variadic_args args, sol::this_state s) const = 0;
 };
 

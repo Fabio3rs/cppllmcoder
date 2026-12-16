@@ -53,6 +53,29 @@ TEST(Cockpit, CommandsUpdateViewWithoutSubmittingChat) {
     state.input_value = "/mode guide";
     commands.submit();
     EXPECT_FALSE(state.auto_approve);
+    state.input_value = "/mcp list";
+    commands.submit();
+#ifdef CPPLLMCODER_MCP
+    EXPECT_EQ(state.tabs.at(static_cast<size_t>(state.selected_tab)), "MCP");
+    model.rebuildMcp(
+        {{"one", "/bin/server"}, {"two", "http://localhost/mcp?hidden"}});
+    EXPECT_EQ(model.mcp_entries.size(), 2u);
+    EXPECT_FALSE(model.mcp_entries.back().contains("hidden"));
+    model.selected_mcp = 1;
+    model.rebuildMcp({});
+    EXPECT_EQ(model.selected_mcp, 0);
+    std::string operation;
+    commands.start_mcp = [&](const std::string &cmd) {
+        operation = cmd;
+        return false;
+    };
+    state.input_value = "/mcp restart one";
+    commands.submit();
+    EXPECT_EQ(operation, "restart one");
+    EXPECT_EQ(state.input_value, "/mcp restart one");
+#else
+    EXPECT_TRUE(state.current_action.contains("ENABLE_MCP"));
+#endif
     EXPECT_TRUE(sent.empty());
     state.input_value = "Olá";
     commands.submit();

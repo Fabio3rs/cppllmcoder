@@ -200,6 +200,10 @@ Component layout(Model &model, Component composer_row,
             text("── Slash Commands ──") | bold | color(Color::Cyan),
             text("  /help /mode /approve /deny /inject <id> /stop /stats"),
             text("  /tasks /tools /logs /pointers /review /diff"),
+#ifdef CPPLLMCODER_MCP
+            text(
+                "  /mcp list | add|update name=endpoint | restart|delete name"),
+#endif
         };
         Element help_window =
             window(text(" Help / Shortcuts "),

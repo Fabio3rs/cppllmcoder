@@ -4,11 +4,11 @@
 #ifdef CPPLLMCODER_MCP
 #include "fs_tools.hpp"
 #include "mcp_tools.hpp"
-#include "prompt_manager.hpp"
 #include "tool_registry.hpp"
 #endif
 #include "llm_chat_streamer.hpp"
 #include "mock_openai_server.hpp"
+#include "prompt_manager.hpp"
 
 extern "C" {
 #include <utf8proc.h>
@@ -248,6 +248,56 @@ TEST(ChatStreamer, CapturesUsageWhenPresent) {
     EXPECT_EQ(usage.prompt_tokens, 5);
     EXPECT_EQ(usage.completion_tokens, 2);
     server.stop();
+}
+
+TEST(AgentRunStep, KeepsLuaGlobalsAcrossUserTurns) {
+    test_support::MockOpenAIServer server;
+    server.setChatStreamHandler([](const json &body, httplib::Response &res) {
+        const auto &messages = body.at("messages");
+        const auto &input =
+            messages.back().at("content").get_ref<const std::string &>();
+        const std::string reply = input.starts_with("save") ? R"lua(<code>
+            local temporary = 40
+            saved = {n=temporary}
+            function add(n) return saved.n + n end
+            return saved.n
+        </code>)lua"
+                                                            : R"lua(<code>
+            return add(2),temporary,saved.n
+        </code>)lua";
+        json chunk;
+        chunk["choices"][0]["delta"]["content"] = reply;
+        res.set_content("data: " + chunk.dump() + "\n\ndata: [DONE]\n\n",
+                        "text/event-stream");
+    });
+    try {
+        server.start();
+    } catch (...) {
+        GTEST_SKIP() << "mock server unavailable";
+    }
+
+    auto opts = make_opts(":memory:", server.baseUrl() + "/v1/");
+    Agent agent(opts, std::make_shared<NullToolRegistry>(),
+                std::make_shared<DefaultPromptManager>(),
+                std::make_shared<AllowAllConsent>(),
+                std::make_shared<NullLogger>(),
+                std::make_shared<CounterStats>());
+    openai::OpenAI openai{"dummy", "", false, opts.endpoint};
+    TestDriver driver;
+    agent.run_step("save", driver, openai);
+    agent.run_step("reuse", driver, openai);
+    server.stop();
+
+    ASSERT_EQ(driver.tool_events.size(), 2u);
+    EXPECT_EQ(driver.tool_events[0].summary, "40");
+    EXPECT_EQ(driver.tool_events[1].summary, "[42,null,40]");
+    const auto cache = agent.get_messages_cache();
+    const auto &prompt =
+        cache.front().at("content").get_ref<const std::string &>();
+    EXPECT_NE(prompt.find("Lua globals persist"), std::string::npos);
+    EXPECT_NE(prompt.find("Lua checkpoint"), std::string::npos);
+    EXPECT_TRUE(cache.back().at("content").get<std::string>().starts_with(
+        "[42,null,40]"));
 }
 
 TEST(AgentRunStep, StreamsAndPersistsAssistant) {

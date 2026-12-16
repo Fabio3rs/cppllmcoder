@@ -1,5 +1,6 @@
 #include <iostream>
 #include <nlohmann/json.hpp>
+#include <unistd.h>
 
 int main() {
     using Json = nlohmann::json;
@@ -26,8 +27,25 @@ int main() {
             const auto &params = request.at("params");
             result["content"] =
                 Json::array({{{"type", "text"}, {"text", params.at("name")}}});
-            result["structuredContent"] = params.at("arguments");
-            result["isError"] = params.at("arguments").value("fail", false);
+            const auto &args = params.at("arguments");
+            if (args.value("rpc_error", false)) {
+                Json error = {{"code", -32602},
+                              {"message", "Invalid input"},
+                              {"data", {{"field", "count"}}}};
+                std::cout << Json{{"jsonrpc", "2.0"},
+                                  {"id", request.at("id")},
+                                  {"error", error}}
+                          << std::endl;
+                continue;
+            }
+            if (!args.value("text_only", false))
+                result["structuredContent"] = args;
+            if (args.value("include_pid", false))
+                result["structuredContent"]["pid"] = getpid();
+            if (args.value("multiple", false))
+                result["content"].push_back(
+                    {{"type", "text"}, {"text", "second"}});
+            result["isError"] = args.value("fail", false);
         } else {
             return 2;
         }

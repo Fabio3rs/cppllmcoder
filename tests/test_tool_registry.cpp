@@ -20,7 +20,7 @@ class DummyTool : public ITool {
         };
     }
 
-    std::expected<sol::object, std::string>
+    ToolResult
     invoke(sol::variadic_args va, sol::this_state s) const override {
         sol::state_view lua(s);
         (void)va;

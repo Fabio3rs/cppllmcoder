@@ -9,6 +9,9 @@
 
 class ToolRegistry;
 
+// Prepare native directory entry methods before indexing VM bindings.
+void prepareFilesystemLua(sol::state_view lua);
+
 // Registra o conjunto mínimo de ferramentas de filesystem.
 void registerFilesystemTools(ToolRegistry &registry, const std::string &root,
                              size_t max_read_bytes = 32 * 1024);

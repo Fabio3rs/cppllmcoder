@@ -23,6 +23,9 @@ class DoneTaskSignal;
 
 class Agent {
   public:
+    static constexpr std::string_view kLuaResetNotice =
+        "Lua VM reset at this point. Previous globals were not restored.";
+
     Agent(const app::Options &opts, std::shared_ptr<ToolRegistry> tools,
           std::shared_ptr<IPromptManager> prompts,
           std::shared_ptr<IToolConsentProvider> consent,
@@ -55,6 +58,8 @@ class Agent {
     const app::Options &get_options() const noexcept { return options; }
 
     app::Options &get_options() noexcept { return options; }
+
+    void refreshToolPrompt();
 
     LuaContext &get_lua_context() noexcept { return luaContext; }
 
