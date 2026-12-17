@@ -11,6 +11,13 @@ namespace llm {
 
 std::string ChatStreamer::stream(nlohmann::json request, IAgentDriver &driver,
                                  Usage *usage_out) {
+    return streamReply(std::move(request), driver, app::ToolMode::Tagged,
+                       usage_out).text;
+}
+
+ModelReply ChatStreamer::streamReply(nlohmann::json request, IAgentDriver &driver,
+                                     app::ToolMode mode, Usage *usage_out) {
+    const bool responses = mode == app::ToolMode::Responses;
     for (int attempt = 0; attempt < retry_cfg_.max_attempts; ++attempt) {
         Usage local_usage{};
         bool got_usage = false;
@@ -19,6 +26,8 @@ std::string ChatStreamer::stream(nlohmann::json request, IAgentDriver &driver,
         }
 
         control_.store(openai::StreamControl::Continue);
+        LuaStream parser(mode);
+        ModelReply result;
         std::string response_buf;
         bool saw_error = false;
         openai::StreamError last_error{};
@@ -26,36 +35,17 @@ std::string ChatStreamer::stream(nlohmann::json request, IAgentDriver &driver,
         openai::CategoryChat::StreamCallbacks cb{
             // on_data
             [&](const nlohmann::json &chunk) -> openai::StreamControl {
-                if (chunk.contains("usage") && !chunk["usage"].is_null() &&
-                    chunk["usage"].is_object()) {
-                    const auto &usage = chunk["usage"];
-                    if (usage.contains("prompt_tokens") &&
-                        usage["prompt_tokens"].is_number_integer() &&
-                        usage.contains("completion_tokens") &&
-                        usage["completion_tokens"].is_number_integer() &&
-                        usage.contains("total_tokens") &&
-                        usage["total_tokens"].is_number_integer()) {
-                        local_usage.prompt_tokens =
-                            usage["prompt_tokens"].get<int>();
-                        local_usage.completion_tokens =
-                            usage["completion_tokens"].get<int>();
-                        local_usage.total_tokens =
-                            usage["total_tokens"].get<int>();
-                        got_usage = true;
-                    }
+                const auto &root = responses && chunk.contains("response")
+                                       ? chunk.at("response") : chunk;
+                if (root.contains("usage") && root.at("usage").is_object()) {
+                    const auto &u = root.at("usage");
+                    local_usage.prompt_tokens = u.value(responses ? "input_tokens" : "prompt_tokens", -1);
+                    local_usage.completion_tokens = u.value(responses ? "output_tokens" : "completion_tokens", -1);
+                    local_usage.total_tokens = u.value("total_tokens", -1);
+                    got_usage = true;
                 }
-                if (!chunk.contains("choices") ||
-                    !chunk["choices"].is_array() || chunk["choices"].empty()) {
-                    return openai::StreamControl::Continue;
-                }
-                const auto &choice = chunk["choices"][0];
-                if (!choice.contains("delta")) {
-                    return openai::StreamControl::Continue;
-                }
-                const auto &delta = choice["delta"];
-                if (delta.contains("content") && delta["content"].is_string()) {
-                    const std::string piece =
-                        delta["content"].get<std::string>();
+                auto piece = parser.append(chunk);
+                if (!piece.empty()) {
                     response_buf += piece;
                     driver.on_token(piece);
                 }
@@ -78,17 +68,24 @@ std::string ChatStreamer::stream(nlohmann::json request, IAgentDriver &driver,
             }};
 
         try {
-            client_.chat.stream(request, cb); // keep request for retries
+            if (responses)
+                client_.stream("responses", request, cb);
+            else
+                client_.chat.stream(request, cb);
+            if (!saw_error && !driver.stop_requested())
+                result = parser.finish();
         } catch (const std::exception &e) {
             saw_error = true;
-            last_error = {e.what(), {}, 0, -1};
+            last_error.message = e.what();
+            last_error.http_code = 400; // local decoding errors are not retryable
         }
 
         // openai-cpp reports intentional stops through on_error. Preserve the
         // partial reply without classifying cancellation as a retryable error.
-        if (saw_error && last_error.cancelled) {
+        if (driver.stop_requested() || (saw_error && last_error.cancelled)) {
             driver.on_turn_complete(response_buf);
-            return response_buf;
+            result.text = std::move(response_buf);
+            return result;
         }
 
         // ── Success ─────────────────────────────────────────────────────────
@@ -97,7 +94,7 @@ std::string ChatStreamer::stream(nlohmann::json request, IAgentDriver &driver,
             if (usage_out && got_usage) {
                 *usage_out = local_usage;
             }
-            return response_buf;
+            return result;
         }
 
         // ── Classify error ───────────────────────────────────────────────────
@@ -118,7 +115,8 @@ std::string ChatStreamer::stream(nlohmann::json request, IAgentDriver &driver,
                                   : "[error] ";
             driver.on_token(prefix + last_error.message);
             driver.on_turn_complete(response_buf);
-            return response_buf;
+            result.text = std::move(response_buf);
+            return result;
         }
 
         // ── Wait with interruptible sleep ────────────────────────────────────

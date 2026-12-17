@@ -5,6 +5,7 @@
 #include <string>
 
 namespace app {
+enum class ToolMode { Tagged = 0, ChatFunction = 1, ChatCustom = 2, Responses = 3 };
 
 struct Options {
     bool verbose = false;
@@ -24,8 +25,8 @@ struct Options {
     int max_tokens = 0;
     int seed = -1;                   // -1 indica aleatório
     std::string session_id_override; // Permite replays ou uso determinístico
-    bool supports_tool_role = true;  // False se usar OpenAI porque eles exigem
-                                     // protocolo especial JSON para tool_call
+    ToolMode tool_mode = ToolMode::Tagged;
+    bool supports_tool_role = true; // Legacy tagged mode only.
     bool list_sessions = false;      // Lista sessões persistidas e sai
     std::string restore_session_id;  // ID de sessão a restaurar
     bool restore_history = false;    // Recarrega histórico do DB se possível

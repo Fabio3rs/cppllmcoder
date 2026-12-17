@@ -2,6 +2,7 @@
 
 #include "agent_driver.hpp"
 #include "llm/retry_policy.hpp"
+#include "llm/lua_protocol.hpp"
 #include <atomic>
 #include <nlohmann/json.hpp>
 #include <openai/openai.hpp>
@@ -27,6 +28,9 @@ class ChatStreamer {
     // Returns the full assistant message.
     std::string stream(nlohmann::json request, IAgentDriver &driver,
                        Usage *usage_out = nullptr);
+
+    ModelReply streamReply(nlohmann::json request, IAgentDriver &driver,
+                           app::ToolMode mode, Usage *usage_out = nullptr);
 
     void request_stop() { control_.store(openai::StreamControl::Stop); }
 

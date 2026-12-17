@@ -84,7 +84,7 @@ void MockOpenAIServer::setRawChatHandler(RawChatHandler handler) {
 
 void MockOpenAIServer::installRoutes() {
     server_.Post(
-        "/v1/chat/completions", [this](const Request &req, Response &res) {
+        R"(/v1/(chat/completions|responses))", [this](const Request &req, Response &res) {
             auto body = nlohmann::json::parse(req.body, nullptr, false);
             if (body.is_discarded()) {
                 set_json_response(res, {{"error", "invalid json"}}, 400);

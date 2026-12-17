@@ -238,17 +238,47 @@ live system prompt.
 
 **Technology:** Lua 5.4 + Sol3
 
-Instead of verbose JSON tool calls, the model emits executable logic inside `<code>` tags.
+Choose how the model sends Lua with `--tool-mode`. Each mode uses the same
+persistent Lua VM, tool permissions and MCP bindings. The model can compose
+multiple local and remote calls inside one script.
 
-Example shape:
+| Mode | Endpoint | Lua input |
+|---|---|---|
+| `tagged` (default) | Chat Completions | An assistant message containing `<code>…</code>` |
+| `chat-function` | Chat Completions | A function named `lua` with one string argument, `code` |
+| `chat-custom` (experimental) | Chat Completions | Raw text in streamed `custom.input` fragments, where supported |
+| `responses` | Responses | A custom tool named `lua` with raw Lua input |
+
+For an OpenAI model supporting free-form custom tools, set `OPENAI_API_KEY`
+and `OPENAI_MODEL` in your environment and run:
+
+```sh
+./build/cppllmcoder --endpoint https://api.openai.com/v1/ \
+    --model "$OPENAI_MODEL" --tool-mode responses
+```
+
+The endpoint is the API base URL, including the trailing slash. Update the
+SDK checkout with `git submodule update --init --recursive` after switching
+branches. For providers that stream only function arguments, use
+`--tool-mode chat-function`. The legacy `--supports_tool_role` flag only
+affects tagged mode.
+
+In tagged mode the prompt requests a block like this:
 
 ```xml
 <code>
-local hits = vector.search("K-Line initialization")
-local result = rlm.spawn("analyze_hits", hits)
-return result
+local files = fs.ls(".")
+return files[1]
 </code>
 ```
+
+Native modes request a single tool call per generation. Only a completed
+call can execute. Text outside the call is prose, even if it contains tags.
+The cockpit displays streamed input while the agent waits for completion.
+The agent stores call metadata and results in SQLite. Responses uses
+`store: false` and replays the relevant output items, including encrypted
+reasoning when supplied. Restore with the same mode to preserve native
+calls. Cross-mode restores represent earlier calls as text.
 
 Why Lua:
 

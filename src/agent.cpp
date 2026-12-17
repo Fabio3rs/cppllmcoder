@@ -197,7 +197,7 @@ Agent::Agent(const app::Options &opts, std::shared_ptr<ToolRegistry> tools,
         std::fprintf(stderr, "[agent] Lua snapshot unavailable: %s\n",
                      restored.error().c_str());
     if (options.restore_history && !history.empty()) {
-        if (tool_registry && tool_registry->findTool("mcp.list"))
+        if (tool_registry && prompt_manager)
             refreshToolPrompt();
         if (previous && restored) {
             if (history.front().role == MessageRole::System)
@@ -226,7 +226,7 @@ void Agent::refreshToolPrompt() {
         history.front().role != MessageRole::System)
         return;
     auto prompt = prompt_manager->buildSystemPrompt(*this);
-    if (history.front().id)
+    if (options.tool_mode == app::ToolMode::Tagged && history.front().id)
         prompt += std::format("\n<id>{}</id>\n",history.front().id);
     messages_cache.front()["content"] = std::move(prompt);
 }
@@ -321,22 +321,18 @@ std::string Agent::run_step(std::string_view input, IAgentDriver &driver,
 
         iterations++;
 
-        nlohmann::json req;
-        req["model"] = options.model;
-        req["messages"] = messages_cache;
-        req["stream"] = true;
-        req["stream_options"] = {{"include_usage", true}};
-
+        auto req = llm::buildRequest(options, messages_cache);
         llm::ChatStreamer streamer(openai_client);
         const auto start = now_steady();
         llm::Usage usage{};
-        const std::string reply =
-            streamer.stream(std::move(req), driver, &usage);
+        auto turn = streamer.streamReply(std::move(req), driver,
+                                         options.tool_mode, &usage);
+        const auto &reply = turn.text;
         const auto end = now_steady();
         const auto duration = elapsed_ms(start, end);
 
         // Never persist or execute a partial tool call after cancellation.
-        if (driver.stop_requested()) {
+        if (driver.stop_requested() || !turn.completed) {
             break;
         }
         full_reply += reply;
@@ -352,6 +348,12 @@ std::string Agent::run_step(std::string_view input, IAgentDriver &driver,
             .duration = duration,
             .token_count = static_cast<unsigned int>(
                 usage.total_tokens >= 0 ? usage.total_tokens : 0)};
+        if (!turn.call_id.empty()) {
+            assistant_msg.content += turn.code;
+            assistant_msg.protocol_json = nlohmann::json{
+                {"mode", static_cast<int>(options.tool_mode)},
+                {"call_id", turn.call_id}, {"output", std::move(turn.output)}}.dump();
+        }
         add_to_history(assistant_msg);
         if (brain_store) {
             brain_store->insertPromptLog(
@@ -364,7 +366,13 @@ std::string Agent::run_step(std::string_view input, IAgentDriver &driver,
             stats_recorder->incrementTokenCount(usage.total_tokens);
         }
 
-        AgentAction action = AgentAction::parse(reply);
+        AgentAction action;
+        if (options.tool_mode == app::ToolMode::Tagged) {
+            action = AgentAction::parse(reply);
+        } else if (!turn.call_id.empty()) {
+            action.lua_code = std::move(turn.code);
+            action.has_code = true;
+        }
 
         if (!action.has_code) {
             idle_turns++;
@@ -427,6 +435,8 @@ std::string Agent::run_step(std::string_view input, IAgentDriver &driver,
                              .updated_at = to_iso8601_ms(now_tool),
                              .duration = lua_duration,
                              .token_count = 0};
+            if (!turn.call_id.empty())
+                tool_msg.protocol_json = nlohmann::json{{"call_id", turn.call_id}}.dump();
             add_to_history(tool_msg);
         }
 
@@ -540,13 +550,21 @@ std::string Agent::prune_message(const Message &msg_ref) const {
 void Agent::append_to_cache(const Message &msg_ref) {
     std::string add_id;
 
-    if (msg_ref.id != 0) {
+    if (!msg_ref.protocol_json.empty()) {
+        messages_cache.push_back({
+            {"role", msg_ref.role_to_string()},
+            {"content", prune_message(msg_ref)},
+            {"native", nlohmann::json::parse(msg_ref.protocol_json)}});
+        return;
+    }
+    if (msg_ref.id != 0 && options.tool_mode == app::ToolMode::Tagged) {
         add_id = std::format("\n<id>{}</id>\n", msg_ref.id);
     }
 
     std::string message = prune_message(msg_ref);
 
-    if (!options.supports_tool_role && msg_ref.role == MessageRole::Tool) {
+    if (options.tool_mode == app::ToolMode::Tagged &&
+        !options.supports_tool_role && msg_ref.role == MessageRole::Tool) {
         auto content =
             std::format("{}\n{}\n{}{}", TOOL_RESPONSE_TAG_OPEN,
                         std::move(message), TOOL_RESPONSE_TAG_CLOSE, add_id);

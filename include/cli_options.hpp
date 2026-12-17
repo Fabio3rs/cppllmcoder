@@ -172,12 +172,29 @@ inline constexpr auto OPTION_SPECS = std::to_array<cli::OptionSpec<Options>>({
         .required = false
     },
     {
+        .long_name = "tool-mode",
+        .short_name = '\0',
+        .takes_value = true,
+        .value_name = "<tagged|chat-function|chat-custom|responses>",
+        .help = "Formato do prompt e do transporte Lua.",
+        .long_help = "tagged usa <code>. chat-function e chat-custom usam Chat Completions. responses usa uma Custom Tool na Responses API.",
+        .allowed_values = {},
+        .apply = [](Options &cfg, std::string_view val) {
+            if (val == "tagged") cfg.tool_mode = ToolMode::Tagged;
+            else if (val == "chat-function") cfg.tool_mode = ToolMode::ChatFunction;
+            else if (val == "chat-custom") cfg.tool_mode = ToolMode::ChatCustom;
+            else if (val == "responses") cfg.tool_mode = ToolMode::Responses;
+            else throw std::invalid_argument("Invalid --tool-mode");
+        },
+        .required = false
+    },
+    {
         .long_name = "supports_tool_role",
         .short_name = 't',
         .takes_value = true,
         .value_name = "<true|false>",
         .help = "Habilita o envio de role=tool para o modelo.",
-        .long_help = "Habilita o envio de role=tool para o modelo. Use 'false' se usar OpenAI porque eles exigem um protocolo especial JSON para tool_call.",
+        .long_help = "Habilita o envio de role=tool para o modelo. Somente no modo tagged. Use false para enviar observações como mensagens user.",
         .allowed_values = {},
         .apply = [](Options &cfg, std::string_view val) {
             cfg.supports_tool_role = (val == "true") || (val == "1");

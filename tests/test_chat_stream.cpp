@@ -662,3 +662,84 @@ TEST(CockpitChat, RetryCleanupTargetsMatchingAgent) {
     EXPECT_EQ(conversation[2].text, "later tool");
     EXPECT_EQ(selected_chat, 1);
 }
+
+TEST(NativeStreaming, ResponsesCompletesWithoutChatSentinel) {
+    test_support::MockOpenAIServer server;
+    server.setChatStreamHandler([](const json &body, httplib::Response &res) {
+        EXPECT_TRUE(body.contains("input"));
+        res.set_content(
+            "data: {\"type\":\"response.custom_tool_call_input.delta\",\"delta\":\"return 42\"}\n\n"
+            "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\","
+            "\"error\":null,\"usage\":{\"input_tokens\":3,\"output_tokens\":2,\"total_tokens\":5},"
+            "\"output\":[{\"type\":\"custom_tool_call\",\"name\":\"lua\","
+            "\"call_id\":\"call_a\",\"input\":\"return 42\"}]}}\n\n",
+            "text/event-stream");
+    });
+    server.start();
+    if (server.port() <= 0) GTEST_SKIP();
+    openai::OpenAI client{"dummy", "", false, server.baseUrl() + "/v1/"};
+    app::Options options;
+    options.tool_mode = app::ToolMode::Responses;
+    StubDriver driver;
+    llm::Usage usage;
+    auto result = llm::ChatStreamer(client).streamReply(
+        llm::buildRequest(options, json::array()), driver, options.tool_mode, &usage);
+    EXPECT_TRUE(result.completed);
+    EXPECT_EQ(result.code, "return 42");
+    EXPECT_EQ(result.call_id, "call_a");
+    EXPECT_EQ(driver.tokens, "return 42");
+    EXPECT_EQ(usage.total_tokens, 5);
+}
+
+TEST(NativeStreaming, DiscardsIncompleteResponses) {
+    test_support::MockOpenAIServer server;
+    server.setChatStreamHandler([](const json &, httplib::Response &res) {
+        res.set_content(
+            "data: {\"type\":\"response.custom_tool_call_input.delta\",\"delta\":\"return 42\"}\n\n"
+            "data: {\"type\":\"response.incomplete\",\"response\":{}}\n\n",
+            "text/event-stream");
+    });
+    server.start();
+    if (server.port() <= 0) GTEST_SKIP();
+    openai::OpenAI client{"dummy", "", false, server.baseUrl() + "/v1/"};
+    app::Options options;
+    options.tool_mode = app::ToolMode::Responses;
+    StubDriver driver;
+    auto result = llm::ChatStreamer(client).streamReply(
+        llm::buildRequest(options, json::array()), driver, options.tool_mode);
+    EXPECT_FALSE(result.completed);
+    EXPECT_TRUE(result.code.empty());
+}
+
+TEST(NativeStreaming, ChatCallsKeepCallIdAcrossFragments) {
+    for (auto mode : {app::ToolMode::ChatFunction, app::ToolMode::ChatCustom}) {
+        test_support::MockOpenAIServer server;
+        server.setChatStreamHandler([](const json &body, httplib::Response &res) {
+            const auto type = body.at("tools").at(0).at("type").get<std::string>();
+            const bool fn = type == "function";
+            const auto key = fn ? "arguments" : "input";
+            json first, last;
+            auto &start = first["choices"][0]["delta"]["tool_calls"][0];
+            start = {{"type", type}, {"index", 0}, {"id", "call_b"}};
+            start[type]["name"] = "lua";
+            start[type][key] = fn ? R"({"code":"return )" : "return ";
+            auto &end = last["choices"][0]["delta"]["tool_calls"][0];
+            end["index"] = 0;
+            end[type][key] = fn ? R"(42"})" : "42";
+            last["choices"][0]["finish_reason"] = "tool_calls";
+            res.set_content("data: " + first.dump() + "\n\ndata: " + last.dump() +
+                            "\n\ndata: [DONE]\n\n", "text/event-stream");
+        });
+        server.start();
+        if (server.port() <= 0) GTEST_SKIP();
+        openai::OpenAI client{"dummy", "", false, server.baseUrl() + "/v1/"};
+        app::Options options;
+        options.tool_mode = mode;
+        StubDriver driver;
+        auto result = llm::ChatStreamer(client).streamReply(
+            llm::buildRequest(options, json::array()), driver, mode);
+        EXPECT_TRUE(result.completed);
+        EXPECT_EQ(result.code, "return 42");
+        EXPECT_EQ(result.call_id, "call_b");
+    }
+}

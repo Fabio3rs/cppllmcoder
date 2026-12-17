@@ -9,6 +9,7 @@ add_executable(cppllmcoder_tests
     test_sqlite3raii.cpp
     test_brain_store.cpp
     test_chat_stream.cpp
+    test_lua_protocol.cpp
     test_cockpit.cpp
     test_agent_run_step.cpp
     test_fs_tools.cpp

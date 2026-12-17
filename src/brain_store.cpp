@@ -94,6 +94,9 @@ BrainStore BrainStore::open(const std::string &path, bool enable_vector) {
         db.exec(core_sql);
     }
 
+    db.exec("CREATE TABLE IF NOT EXISTS message_protocol ("
+            "message_id INTEGER PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE,"
+            "payload TEXT NOT NULL)");
     return BrainStore(std::move(db));
 }
 
@@ -266,7 +269,14 @@ int64_t BrainStore::insertMessage(const Message &msg) {
     stmt.reset();
     stmt.clear();
 
-    return db_.lastInsertRowId();
+    const auto id = db_.lastInsertRowId();
+    if (!msg.protocol_json.empty()) {
+        auto meta = db_.prepare("INSERT INTO message_protocol VALUES (?, ?)",
+                                "save native tool metadata");
+        meta.bind(1, id).bind(2, msg.protocol_json);
+        meta.step();
+    }
+    return id;
 }
 
 SessionInfo BrainStore::loadSession(std::string_view session_id) const {
@@ -311,7 +321,9 @@ std::vector<Message> BrainStore::loadMessages(std::string_view session_id,
     auto stmt = db_.prepare(
         R"sql(
         SELECT id, role, content, token_count, duration_ms,
-               created_at, updated_at
+               created_at, updated_at,
+               COALESCE((SELECT payload FROM message_protocol
+                         WHERE message_id = messages.id), '')
         FROM messages
         WHERE id IN (
             SELECT id FROM (
@@ -338,6 +350,7 @@ std::vector<Message> BrainStore::loadMessages(std::string_view session_id,
             std::chrono::milliseconds{sqlite3_column_int64(stmt.get(), 4)};
         m.created_at = column_text(stmt.get(), 5);
         m.updated_at = column_text(stmt.get(), 6);
+        m.protocol_json = column_text(stmt.get(), 7);
         m.session_id = std::string(session_id);
         out.push_back(std::move(m));
     }
