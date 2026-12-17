@@ -1,6 +1,7 @@
 #include "model.hpp"
 #include "views.hpp"
 #include <algorithm>
+#include <format>
 #include <ftxui/component/event.hpp>
 #include <utility>
 
@@ -98,6 +99,32 @@ static Element inspectorPanel(const CockpitState &state,
         }
     }
 
+    const auto &vm = state.lua_stats;
+    if (vm.interval > 0) {
+        lines.push_back(separator());
+        lines.push_back(
+            text(vm.running ? "Lua VM · running" : "Lua VM · last block") |
+            bold | color(Color::Cyan));
+        const auto instructions =
+            vm.interval == 1       ? std::to_string(vm.instructions)
+            : vm.instructions == 0 ? std::format("<{}", vm.interval)
+                                   : std::format("~{}", vm.instructions);
+        lines.push_back(text(std::format("Instructions {} (step {})",
+                                         instructions, vm.interval)));
+        lines.push_back(text(std::format("{:.2f} M instructions/s",
+                                         vm.instructionsPerSecond() / 1e6)));
+        lines.push_back(
+            text(std::format("Heap {} KiB · peak {} KiB", vm.memory / 1024,
+                             vm.peak_memory / 1024)));
+        lines.push_back(
+            text(std::format("Released {} KiB", vm.released_bytes / 1024)));
+        lines.push_back(text(std::format(
+            "Elapsed {:.2f} ms", static_cast<double>(vm.elapsed_us) / 1000)));
+        lines.push_back(
+            text(std::format("Tools {} · {:.2f} ms", vm.tool_calls,
+                             static_cast<double>(vm.tool_us) / 1000)));
+    }
+
     lines.push_back(separator());
     lines.push_back(text("Current Action") | bold | color(Color::Yellow));
     lines.push_back(paragraph(state.current_action));
@@ -159,6 +186,7 @@ Component layout(Model &model, Component composer_row,
             hbox({
                 text(busy ? " ◉ " : " ○ ") |
                     color(busy ? Color::Yellow : Color::Green),
+                text(cockpit.runtime_status) | dim,
                 paragraph(cockpit.current_action) | flex,
                 text(" ptrs:" + std::to_string(cockpit.pointers.size())) | dim,
                 text(" "),
@@ -198,6 +226,7 @@ Component layout(Model &model, Component composer_row,
             text("  Home/End         Jump to top / resume auto-scroll"),
             text(""),
             text("── Slash Commands ──") | bold | color(Color::Cyan),
+            text("  /queue [message] /interrupt <message> /status"),
             text("  /help /mode /approve /deny /inject <id> /stop /stats"),
             text("  /tasks /tools /logs /pointers /review /diff"),
 #ifdef CPPLLMCODER_MCP

@@ -5,6 +5,7 @@
 #include <functional>
 
 class IAgentDriver;
+class AgentRuntime;
 namespace cockpit {
 struct Model;
 struct Commands {
@@ -15,6 +16,7 @@ struct Commands {
     IAgentDriver &driver;
     std::function<bool()> stop_turn;
     std::function<bool(const std::string &)> start_mcp = {};
+    AgentRuntime *runtime = nullptr;
 
     void discardExpiredApprovals();
     void submit();

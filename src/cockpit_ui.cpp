@@ -1,6 +1,6 @@
 #include "cockpit_ui.hpp"
 
-#include "cockpit_agent_driver.hpp"
+#include "agent_runtime.hpp"
 #include "getenv.hpp"
 #include "mcp_tools.hpp"
 #include "utils/utf8_text.hpp"
@@ -105,8 +105,7 @@ int runCockpitUi(CockpitAppDeps deps) {
     std::vector<AgentEvent> pending_events;
     std::vector<ApprovalItem> pending_approvals;
     std::optional<cockpit::DatabaseUpdate> pending_update;
-    std::atomic<bool> agent_busy{false};
-    CockpitAgentDriver driver(event_bus);
+
     auto screen = ScreenInteractive::Fullscreen();
     screen.TrackMouse(true);
 
@@ -129,13 +128,10 @@ int runCockpitUi(CockpitAppDeps deps) {
             screen.PostEvent(Event::Custom);
         });
     std::jthread bus_thread([&](std::stop_token stop) {
-        std::stop_callback wake(
-            stop, [&] { event_bus->post(EvAgentFinished{"__quit", ""}); });
-        while (!stop.stop_requested()) {
-            auto ev = event_bus->wait_next();
+        while (auto ev = event_bus->wait_next(stop)) {
             {
                 std::lock_guard lock(event_mutex);
-                pending_events.push_back(std::move(ev));
+                pending_events.push_back(std::move(*ev));
             }
             screen.PostEvent(Event::Custom);
         }
@@ -168,83 +164,54 @@ int runCockpitUi(CockpitAppDeps deps) {
 
 #ifdef CPPLLMCODER_MCP
     model.rebuildMcp(agent.get_options().mcp_servers);
-    std::optional<std::expected<std::string, std::string>> mcp_result;
+    struct McpResult {
+        std::expected<std::string, std::string> result;
+        std::vector<ToolItem> tools;
+        std::map<std::string, std::string> servers;
+    };
+    std::optional<McpResult> mcp_result;
 #endif
-    std::jthread agent_thread;
-    auto start_agent_turn = [&](const std::string &user_msg) {
-        if (model.mcp_busy) {
-            state.current_action = "Wait for the MCP change to finish";
-            return false;
-        }
-        if (agent_busy.load(std::memory_order_relaxed)) {
-            state.current_action =
-                "Agent busy, wait for current turn to finish.";
-            return false;
-        }
-        agent_busy.store(true, std::memory_order_relaxed);
-        state.current_action = "Running agent turn...";
-        state.conversation.push_back(
-            ChatItem{ChatRole::User, "", user_msg, {}});
-        state.conversation.push_back(ChatItem{ChatRole::Assistant, "", "", {}});
-        model.trimChat();
-        if (agent_thread.joinable())
-            agent_thread.join();
-        driver.beginTurn();
-        deps.consent->beginTurn();
-        agent_thread = std::jthread([&, user_msg](std::stop_token stop) {
-            std::stop_callback cancel(stop, [&] {
-                driver.request_stop();
-                deps.consent->cancelTurn();
-            });
-            try {
-                agent.run_step(user_msg, driver, openai_client);
-            } catch (const std::exception &e) {
-                event_bus->post(EvAgentError{"main", e.what()});
-            }
-            if (driver.stop_requested())
-                event_bus->post(EvAgentFinished{"main", ""});
-            agent_busy.store(false);
-            screen.PostEvent(Event::Custom);
-        });
-        return true;
-    };
-
-    auto stop_turn = [&] {
-        return agent_busy.load() && agent_thread.request_stop();
-    };
-    cockpit::Commands commands{model, *deps.consent, start_agent_turn, driver,
-                               stop_turn};
+    AgentRuntime runtime(event_bus, "main",
+                         [&](std::string_view message, IAgentDriver &driver) {
+                             agent.run_step(message, driver, openai_client);
+                         });
+    cockpit::Commands commands{model, *deps.consent,
+                               [&](const std::string &message) {
+                                   return runtime.sendMessage(message);
+                               },
+                               runtime, [&] { return runtime.stopTurn(); }};
+    commands.runtime = &runtime;
 #ifdef CPPLLMCODER_MCP
-    // Both operations own the same worker. Only the UI thread admits work.
     commands.start_mcp = [&](const std::string &command) {
-        if (agent_busy.load() || model.mcp_busy) {
+        if (model.mcp_busy || !runtime.administer([&, command] {
+                McpResult update;
+                try {
+                    update.result = manageMcp(agent, command);
+                    if (update.result) {
+                        update.tools =
+                            buildToolItemsFromRegistry(*deps.runtime.tools);
+                        update.servers = agent.get_options().mcp_servers;
+                    }
+                } catch (const std::exception &ex) {
+                    update.result = std::unexpected(ex.what());
+                }
+                std::lock_guard lock(event_mutex);
+                mcp_result = std::move(update);
+            })) {
             state.current_action =
                 "Busy. MCP changes are allowed between turns only";
             return false;
         }
-        if (agent_thread.joinable())
-            agent_thread.join();
         model.mcp_busy = true;
         state.current_action = "Updating MCP servers...";
-        agent_thread = std::jthread([&, command] {
-            std::expected<std::string, std::string> result;
-            try {
-                result = manageMcp(agent, command);
-            } catch (const std::exception &ex) {
-                result = std::unexpected(ex.what());
-            }
-            {
-                std::lock_guard lock(event_mutex);
-                mcp_result = std::move(result);
-            }
-            screen.PostEvent(Event::Custom);
-        });
         return true;
     };
 #endif
     auto input = cockpit::composer(model, [&] { commands.submit(); });
-    auto root = cockpit::layout(
-        model, input, [&] { return agent_busy.load() || model.mcp_busy; });
+    auto root = cockpit::layout(model, input, [&] {
+        return runtime.snapshot().activity != AgentActivity::Idle ||
+               model.mcp_busy;
+    });
     screen.Loop(CatchEvent(root, [&](Event event) {
         if (event == Event::CtrlC) {
             screen.ExitLoopClosure()();
@@ -270,17 +237,22 @@ int runCockpitUi(CockpitAppDeps deps) {
                 pending_approvals.clear();
             }
             model.applyEvents(drained);
+            const auto status = runtime.snapshot();
+            state.lua_stats = status.lua;
+            state.runtime_status = std::format(
+                "{} {} · #{} · {} queued  ", activityName(status.activity),
+                status.current_tool, status.turn_id, status.pending);
 #ifdef CPPLLMCODER_MCP
             if (completed) {
                 model.mcp_busy = false;
-                if (*completed) {
-                    state.tools =
-                        buildToolItemsFromRegistry(*deps.runtime.tools);
+                if (completed->result) {
+                    state.tools = std::move(completed->tools);
                     model.rebuildTools();
-                    model.rebuildMcp(agent.get_options().mcp_servers);
-                    state.current_action = **completed;
+                    model.rebuildMcp(completed->servers);
+                    state.current_action = *completed->result;
                 } else {
-                    state.current_action = "MCP error: " + completed->error();
+                    state.current_action =
+                        "MCP error: " + completed->result.error();
                 }
                 model.pushLog(LogKind::MCP, state.current_action);
                 model.rebuildLogs();
@@ -299,7 +271,8 @@ int runCockpitUi(CockpitAppDeps deps) {
         }
         return true;
     }));
-    agent_thread.request_stop();
+    runtime.requestShutdown();
+    runtime.join();
     database_thread.request_stop();
     deps.consent->set_request_callback({});
     return 0;

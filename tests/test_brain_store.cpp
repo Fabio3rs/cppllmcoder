@@ -1,3 +1,5 @@
+#include "uuid_utils.hpp"
+#include <filesystem>
 #include "brain_store.hpp"
 #include "sqlite3raii.hpp"
 #include <algorithm>
@@ -161,4 +163,50 @@ TEST(BrainStore, ListsSessionsWithMessageCounts) {
     ASSERT_NE(it2, sessions.end());
     EXPECT_EQ(it1->message_count, 1);
     EXPECT_EQ(it2->message_count, 1);
+}
+
+TEST(BrainStore, UpgradesLegacyLuaLogsAndPreservesUnknownMetrics) {
+    const auto path = std::filesystem::temp_directory_path() /
+                      (utils::generate_uuid_v4() + ".db");
+    {
+        SqliteDb legacy(path.string());
+        legacy.exec(R"(
+            CREATE TABLE execution_logs (
+              id INTEGER PRIMARY KEY, task_id TEXT, session_id TEXT, lua_script TEXT,
+              stdout_output TEXT, stderr_hints TEXT, tokens_used INTEGER,
+              duration_ms INTEGER, created_at TEXT, updated_at TEXT);
+            INSERT INTO execution_logs(id,lua_script) VALUES (1,'old');
+        )");
+    }
+    {
+        auto store = BrainStore::open(path.string(), false);
+        LuaStats stats;
+        stats.interval = 128;
+        stats.instructions = 1LL << 34;
+        stats.peak_memory = 12345;
+        stats.tool_calls = 2;
+        stats.tool_us = 987;
+        store.insertExecutionLog("", "s", "new", "", "", 0, {}, &stats);
+        store.insertExecutionLog("", "s", "unmetered", "", "", 0, {});
+    }
+    {
+        auto store = BrainStore::open(path.string(), false);
+        auto stmt =
+            prepare_or_throw(store.raw_db(),
+                             "SELECT instruction_count, instruction_interval, "
+                             "peak_memory_bytes, tool_call_count, "
+                             "tool_duration_us FROM execution_logs ORDER BY id",
+                             "telemetry");
+        ASSERT_EQ(sqlite3_step(stmt.get()), SQLITE_ROW);
+        EXPECT_EQ(sqlite3_column_type(stmt.get(), 0), SQLITE_NULL);
+        ASSERT_EQ(sqlite3_step(stmt.get()), SQLITE_ROW);
+        EXPECT_EQ(sqlite3_column_int64(stmt.get(), 0), 1LL << 34);
+        EXPECT_EQ(sqlite3_column_int(stmt.get(), 1), 128);
+        EXPECT_EQ(sqlite3_column_int(stmt.get(), 2), 12345);
+        EXPECT_EQ(sqlite3_column_int(stmt.get(), 3), 2);
+        EXPECT_EQ(sqlite3_column_int(stmt.get(), 4), 987);
+        ASSERT_EQ(sqlite3_step(stmt.get()), SQLITE_ROW);
+        EXPECT_EQ(sqlite3_column_type(stmt.get(), 0), SQLITE_NULL);
+    }
+    std::filesystem::remove(path);
 }

@@ -86,7 +86,27 @@ inline constexpr cli::OptionSpec<Options> kWorkdirOption{
         },
     .required = false};
 
+inline constexpr cli::OptionSpec<Options> kLuaMeteringOption{
+    .long_name = "lua-metering",
+    .short_name = '\0',
+    .takes_value = true,
+    .value_name = "<normal|profiling|precise>",
+    .help = "Telemetria de instruções Lua (padrão normal).",
+    .long_help = "Amostra a cada 4096, 128 ou 1 instrução, respectivamente.",
+    .allowed_values = {},
+    .apply = [](Options &cfg, std::string_view value) {
+        if (value == "normal")
+            cfg.lua_metering = LuaMetering::Normal;
+        else if (value == "profiling")
+            cfg.lua_metering = LuaMetering::Profiling;
+        else if (value == "precise")
+            cfg.lua_metering = LuaMetering::Precise;
+        else
+            throw std::invalid_argument("Invalid --lua-metering");
+    }};
+
 inline constexpr auto OPTION_SPECS = std::to_array<cli::OptionSpec<Options>>({
+    kLuaMeteringOption,
 #ifdef CPPLLMCODER_MCP
     kMcpStdioOption,
 #ifdef CPPLLMCODER_MCP_HTTP

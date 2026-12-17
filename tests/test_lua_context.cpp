@@ -256,3 +256,70 @@ TEST(LuaSnapshots, RestoresLastGraphAndRejectsCorruptData) {
     EXPECT_FALSE(clean.enableSnapshots(save, snapshot));
     EXPECT_EQ(clean.execute("return v==nil and factorial==nil").value(), "true");
 }
+
+TEST(LuaTelemetry, ModesCountPerChunkAndExposeLiveMetrics) {
+    for (auto mode :
+         {LuaMetering::Normal, LuaMetering::Profiling, LuaMetering::Precise}) {
+        LuaContext lua(mode);
+        std::vector<LuaStats> samples;
+        auto result = lua.execute(
+            R"(
+            local n = 0
+            for i=1,10000 do n=n+i end
+            local stats = vm.stats()
+            assert(stats.instructions > 0 and stats.instructions <= vm.instructions())
+            assert(stats.memory > 0 and stats.peak_memory >= stats.memory)
+            return n
+        )",
+            {}, [&](const LuaStats &stats) { samples.push_back(stats); });
+        ASSERT_TRUE(result) << result.error();
+        EXPECT_EQ(*result, "50005000");
+        const auto stats = lua.lastStats();
+        EXPECT_EQ(stats.interval, static_cast<int>(mode));
+        EXPECT_EQ(stats.instructions % stats.interval, 0);
+        EXPECT_GE(stats.instructions, 16384);
+        ASSERT_GE(samples.size(), 2U);
+        EXPECT_TRUE(samples.front().running);
+        EXPECT_FALSE(samples.back().running);
+        EXPECT_EQ(samples.back().instructions, stats.instructions);
+        ASSERT_TRUE(lua.execute("return 1"));
+        if (mode == LuaMetering::Precise)
+            EXPECT_GT(lua.lastStats().instructions, 0);
+        else
+            EXPECT_EQ(lua.lastStats().instructions, 0);
+    }
+}
+
+TEST(LuaTelemetry, ToolCallsHeapAndFailureAreMeasuredIndependently) {
+    DefaultToolRegistry reg;
+    reg.registerTool(std::make_shared<EchoTool>());
+    LuaContext lua;
+    lua.bindTools(reg);
+    auto result = lua.execute(R"(
+        saved = string.rep("x", 65536)
+        assert(echo("a")=="a")
+        echo("b")
+        return vm.stats().tool_calls
+    )");
+    ASSERT_TRUE(result) << result.error();
+    EXPECT_EQ(*result, "2");
+    const auto stats = lua.lastStats();
+    EXPECT_EQ(stats.tool_calls, 2);
+    EXPECT_GE(stats.memory - stats.memory_before, 65536);
+    EXPECT_GE(stats.peak_memory, stats.memory);
+    EXPECT_LE(stats.tool_us, stats.elapsed_us);
+    EXPECT_FALSE(lua.execute("error('failed')"));
+    EXPECT_EQ(lua.lastStats().tool_calls, 0);
+    EXPECT_FALSE(lua.lastStats().running);
+    EXPECT_EQ(lua.execute("return #saved").value(), "65536");
+}
+
+TEST(LuaTelemetry, CancellationEndsSampleAndRestoresHook) {
+    LuaContext lua;
+    int checks = 0;
+    EXPECT_FALSE(
+        lua.execute("while true do end", [&] { return ++checks > 2; }));
+    EXPECT_GE(lua.lastStats().instructions, 8192);
+    EXPECT_FALSE(lua.lastStats().running);
+    EXPECT_EQ(lua.execute("return vm.instructions()").value(), "0");
+}

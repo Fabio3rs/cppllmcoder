@@ -5,7 +5,7 @@ add_library(sqlite_vec SHARED
 )
 
 target_include_directories(sqlite_vec
-    PRIVATE SYSTEM
+    SYSTEM PRIVATE
         ${SQLite3_INCLUDE_DIRS}
         ${CMAKE_CURRENT_SOURCE_DIR}/vendor/sqlite-vec
         ${CMAKE_CURRENT_SOURCE_DIR}/vendor/generated/sqlite-vec/include

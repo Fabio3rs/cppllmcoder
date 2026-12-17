@@ -1,6 +1,7 @@
 #pragma once
 
 #include "cockpit_chat.hpp"
+#include "lua_stats.hpp"
 
 #include <chrono>
 #include <deque>
@@ -128,7 +129,8 @@ struct CockpitState {
     std::vector<LogLine> logs;
     std::vector<LogLine> db_logs;
     std::vector<ApprovalItem> approvals;
-    std::deque<std::pair<std::string, std::string>> pending_turns;
+    std::string runtime_status;
+    LuaStats lua_stats;
     std::vector<DiffHunk> diff_hunks;
     std::vector<ChatItem> conversation;
     int selected_chat = 0;

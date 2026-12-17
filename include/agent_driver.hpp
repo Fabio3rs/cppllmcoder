@@ -7,7 +7,7 @@
 // Modelo de threading:
 //   - Cada Agent roda em sua própria thread (AgentThread)
 //   - A TUI roda na main thread (FTXUI exige isso)
-//   - Comunicação Agent → TUI via AgentEventBus (fila lock-free por agente)
+//   - Comunicação Agent → TUI via AgentEventBus (fila sincronizada)
 //   - Comunicação TUI → Agent via IAgentDriver (atomic stop + injeção mutex)
 //
 // Fluxo de dados:
@@ -25,15 +25,16 @@
 //
 // Nenhum dado de UI é tocado pelas threads de agente diretamente.
 
+#include "blocking_queue.hpp"
+#include "lua_stats.hpp"
 #include <atomic>
 #include <chrono>
-#include <condition_variable>
+#include <cstdint>
 #include <functional>
 #include <future>
 #include <memory>
 #include <mutex>
 #include <optional>
-#include <queue>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -86,9 +87,39 @@ struct EvSubAgentFeedback {
     bool inject_parent = true;
 };
 
+enum class AgentActivity {
+    Idle,
+    Generating,
+    ExecutingLua,
+    ExecutingTool,
+    WaitingForApproval,
+    UpdatingMcp,
+    Cancelling
+};
+
+struct EvMessageConsumed {
+    std::string agent_id;
+    std::uint64_t turn_id;
+    std::uint64_t message_id;
+    std::string content;
+};
+struct EvInferenceStarted {
+    std::string agent_id;
+    std::uint64_t turn_id;
+    std::uint64_t inference_id;
+};
+struct EvRuntimeTurnEnded {
+    std::string agent_id;
+    std::uint64_t turn_id;
+    bool cancelled;
+    std::string error;
+};
+struct EvRuntimeChanged {};
+
 using AgentEvent =
     std::variant<EvToken, EvTurnComplete, EvToolCall, EvAgentFinished,
-                 EvAgentError, EvRetry, EvSubAgentFeedback>;
+                 EvAgentError, EvRetry, EvSubAgentFeedback, EvMessageConsumed,
+                 EvInferenceStarted, EvRuntimeTurnEnded, EvRuntimeChanged>;
 
 enum class AgentState { Running, Waiting, Finished, Errored };
 
@@ -106,42 +137,7 @@ struct AgentStatus {
 // Bus de eventos: thread-safe, drenado pela TUI na main thread
 // ─────────────────────────────────────────────────────────────────────────────
 
-class AgentEventBus {
-  public:
-    void post(AgentEvent ev) {
-        {
-            std::lock_guard lock(mutex_);
-            queue_.push(std::move(ev));
-        }
-        cv_.notify_one();
-    }
-
-    // Drena todos os eventos disponíveis agora (sem bloquear).
-    // Chamado pelo loop da TUI a cada frame ou via callback.
-    std::vector<AgentEvent> drain() {
-        std::vector<AgentEvent> out;
-        std::lock_guard lock(mutex_);
-        while (!queue_.empty()) {
-            out.push_back(std::move(queue_.front()));
-            queue_.pop();
-        }
-        return out;
-    }
-
-    // Versão bloqueante — útil para AutoDriver sem TUI.
-    AgentEvent wait_next() {
-        std::unique_lock lock(mutex_);
-        cv_.wait(lock, [&] { return !queue_.empty(); });
-        AgentEvent ev = std::move(queue_.front());
-        queue_.pop();
-        return ev;
-    }
-
-  private:
-    std::mutex mutex_;
-    std::condition_variable cv_;
-    std::queue<AgentEvent> queue_;
-};
+using AgentEventBus = BlockingQueue<AgentEvent>;
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Interface que o Agent::run_loop() usa para controle e I/O
@@ -171,6 +167,10 @@ class IAgentDriver {
     // buffer de streaming do turno atual.
     //
     // Implementação padrão: no-op (não quebra implementações existentes).
+    virtual void on_activity(AgentActivity, std::string_view = {}) {}
+    virtual void on_lua_stats(const LuaStats &) {}
+    virtual void on_inference_start() {}
+    virtual void on_inference_failed(std::string_view) {}
     virtual void on_retry(int /*attempt*/) {}
 
     // Resultado de uma tool call (para telemetria/TUI)
@@ -181,6 +181,7 @@ class IAgentDriver {
 
     // Hard stop: o loop checa isso entre rodadas do ReAct.
     // Implementado com atomic — sem lock, seguro chamar de qualquer thread.
+    virtual std::stop_token turnToken() const { return {}; }
     virtual bool stop_requested() const = 0;
     virtual void request_stop() = 0;
 
@@ -233,19 +234,11 @@ class InteractiveDriver final : public IAgentDriver {
     }
 
     std::optional<std::string> next_injection() override {
-        std::lock_guard lock(inject_mutex_);
-        if (inject_queue_.empty())
-            return std::nullopt;
-        auto msg = std::move(inject_queue_.front());
-        inject_queue_.pop();
-        return msg;
+        return inject_queue_.try_pop();
     }
 
     void inject(std::string message) override {
-        {
-            std::lock_guard lock(inject_mutex_);
-            inject_queue_.push(std::move(message));
-        }
+        inject_queue_.post(std::move(message));
     }
 
     // Interativo: sem timeout, sem critério automático de parada
@@ -259,8 +252,7 @@ class InteractiveDriver final : public IAgentDriver {
     std::shared_ptr<AgentEventBus> bus_;
     std::string agent_id_;
     std::atomic<bool> stop_{false};
-    std::mutex inject_mutex_;
-    std::queue<std::string> inject_queue_;
+    BlockingQueue<std::string> inject_queue_;
 };
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -304,19 +296,11 @@ class AutoDriver final : public IAgentDriver {
     }
 
     std::optional<std::string> next_injection() override {
-        std::lock_guard lock(inject_mutex_);
-        if (inject_queue_.empty())
-            return std::nullopt;
-        auto msg = std::move(inject_queue_.front());
-        inject_queue_.pop();
-        return msg;
+        return inject_queue_.try_pop();
     }
 
     void inject(std::string message) override {
-        {
-            std::lock_guard lock(inject_mutex_);
-            inject_queue_.push(std::move(message));
-        }
+        inject_queue_.post(std::move(message));
     }
 
     std::optional<std::chrono::milliseconds> timeout() const override {
@@ -332,8 +316,7 @@ class AutoDriver final : public IAgentDriver {
     std::string agent_id_;
     Config cfg_;
     std::atomic<bool> stop_{false};
-    std::mutex inject_mutex_;
-    std::queue<std::string> inject_queue_;
+    BlockingQueue<std::string> inject_queue_;
 };
 
 inline AutoDriver::AutoDriver(std::shared_ptr<AgentEventBus> bus,
@@ -382,8 +365,7 @@ class SubAgentDriver final : public IAgentDriver {
     std::string agent_id_;
     Config cfg_;
     std::atomic<bool> stop_{false};
-    std::mutex inject_mutex_;
-    std::queue<std::string> inject_queue_;
+    BlockingQueue<std::string> inject_queue_;
 };
 
 inline SubAgentDriver::SubAgentDriver(std::shared_ptr<AgentEventBus> bus,
@@ -433,18 +415,11 @@ inline void SubAgentDriver::request_stop() {
 }
 
 inline std::optional<std::string> SubAgentDriver::next_injection() {
-    std::lock_guard lock(inject_mutex_);
-    if (inject_queue_.empty()) {
-        return std::nullopt;
-    }
-    auto msg = std::move(inject_queue_.front());
-    inject_queue_.pop();
-    return msg;
+    return inject_queue_.try_pop();
 }
 
 inline void SubAgentDriver::inject(std::string message) {
-    std::lock_guard lock(inject_mutex_);
-    inject_queue_.push(std::move(message));
+    inject_queue_.post(std::move(message));
 }
 
 inline std::optional<std::chrono::milliseconds>
@@ -499,334 +474,61 @@ class AgentHandle {
 // AgentManager: spawna e rastreia agentes
 // ─────────────────────────────────────────────────────────────────────────────
 
+class AgentRuntime;
+
 class AgentManager {
-  private:
-    struct ManagedAgentRecord {
-        std::string id;
-        std::optional<std::string> parent_id;
-        std::shared_ptr<IAgentDriver> driver;
-        std::shared_future<std::string> result;
-        AgentState state = AgentState::Running;
-        bool waiting_for_parent = false;
-        std::string waiting_reason;
-        std::chrono::steady_clock::time_point started_steady{};
-        std::optional<std::chrono::steady_clock::time_point> finished_steady{};
-        std::chrono::system_clock::time_point started_at{};
-        std::optional<std::chrono::system_clock::time_point> finished_at{};
-        std::string last_error{};
-    };
-
-    AgentStatus to_status(const ManagedAgentRecord &rec) const {
-        AgentStatus st;
-        st.agent_id = rec.id;
-        st.parent_id = rec.parent_id;
-        st.state = rec.state;
-        st.last_error = rec.last_error;
-        const auto end_steady =
-            rec.finished_steady.value_or(std::chrono::steady_clock::now());
-        st.runtime_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
-            end_steady - rec.started_steady);
-        st.started_at = rec.started_at;
-        st.finished_at = rec.finished_at;
-        return st;
-    }
-
   public:
     explicit AgentManager(std::shared_ptr<AgentEventBus> bus)
         : bus_(std::move(bus)) {}
+    ~AgentManager();
 
     struct SubAgentDispatchHooks {
         std::function<void(std::string_view)> parent_inject;
         std::function<std::string(std::string_view)> feedback_formatter;
     };
 
-    bool park_agent(std::string_view agent_id, std::string reason = {}) {
-        std::lock_guard lock(registry_mutex_);
-        auto it = registry_.find(std::string(agent_id));
-        if (it == registry_.end()) {
-            return false;
-        }
-        auto &rec = *it->second;
-        rec.state = AgentState::Waiting;
-        rec.waiting_for_parent = true;
-        rec.waiting_reason = std::move(reason);
-        return true;
-    }
-
-    bool wake_agent(std::string_view agent_id) {
-        std::lock_guard lock(registry_mutex_);
-        auto it = registry_.find(std::string(agent_id));
-        if (it == registry_.end()) {
-            return false;
-        }
-        auto &rec = *it->second;
-        rec.waiting_for_parent = false;
-        rec.waiting_reason.clear();
-        if (rec.state == AgentState::Waiting) {
-            rec.state = AgentState::Running;
-        }
-        return true;
-    }
-
-    std::optional<std::string> waiting_reason(std::string_view agent_id) const {
-        std::lock_guard lock(registry_mutex_);
-        auto it = registry_.find(std::string(agent_id));
-        if (it == registry_.end() || !it->second->waiting_for_parent) {
-            return std::nullopt;
-        }
-        return it->second->waiting_reason;
-    }
-
-    // Spawna um sub-agente automático.
-    // `task_fn` é o callable que roda o loop do agente — tipicamente
-    // uma lambda que cria um Agent e chama agent.run(driver, initial_task).
-    AgentHandle
-    spawn_auto(std::string agent_id, AutoDriver::Config cfg,
-               std::function<std::string(IAgentDriver &)> task_fn,
-               std::optional<std::string> parent_id = std::nullopt) {
-
-        auto driver = std::make_shared<AutoDriver>(bus_, agent_id, cfg);
-
-        auto record = std::make_shared<ManagedAgentRecord>();
-        record->id = agent_id;
-        record->parent_id = std::move(parent_id);
-        record->driver = driver;
-        record->state = AgentState::Running;
-        record->started_steady = std::chrono::steady_clock::now();
-        record->started_at = std::chrono::system_clock::now();
-
-        std::weak_ptr<ManagedAgentRecord> weak_record = record;
-
-        auto future = std::async(
-            std::launch::async,
-            [driver, fn = std::move(task_fn), id = agent_id, bus = bus_,
-             weak_record]() mutable -> std::string {
-                try {
-                    auto result = fn(*driver);
-                    if (auto rec = weak_record.lock()) {
-                        rec->state = AgentState::Finished;
-                        rec->finished_steady = std::chrono::steady_clock::now();
-                        rec->finished_at = std::chrono::system_clock::now();
-                        rec->last_error.clear();
-                    }
-                    bus->post(EvAgentFinished{id, result});
-                    return result;
-                } catch (const std::exception &e) {
-                    if (auto rec = weak_record.lock()) {
-                        rec->state = AgentState::Errored;
-                        rec->finished_steady = std::chrono::steady_clock::now();
-                        rec->finished_at = std::chrono::system_clock::now();
-                        rec->last_error = e.what();
-                    }
-                    bus->post(EvAgentError{id, e.what()});
-                    throw;
-                }
-            });
-
-        auto shared_future = future.share();
-        record->result = shared_future;
-
-        {
-            std::lock_guard lock(registry_mutex_);
-            registry_[record->id] = record;
-        }
-
-        return AgentHandle{std::move(agent_id), std::move(driver),
-                           std::move(shared_future)};
-    }
-
-    // Spawna um sub-agente com feedback bidirecional opcional.
-    AgentHandle
-    spawn_subagent(std::string agent_id, SubAgentDriver::Config cfg,
-                   std::function<std::string(IAgentDriver &)> task_fn,
-                   std::optional<std::string> parent_id = std::nullopt) {
-
-        auto driver = std::make_shared<SubAgentDriver>(bus_, agent_id, cfg);
-
-        auto record = std::make_shared<ManagedAgentRecord>();
-        record->id = agent_id;
-        if (parent_id) {
-            record->parent_id = std::move(parent_id);
-        } else if (!cfg.parent_id.empty()) {
-            record->parent_id = cfg.parent_id;
-        }
-        record->driver = driver;
-        record->state = AgentState::Running;
-        record->started_steady = std::chrono::steady_clock::now();
-        record->started_at = std::chrono::system_clock::now();
-
-        std::weak_ptr<ManagedAgentRecord> weak_record = record;
-
-        auto future = std::async(
-            std::launch::async,
-            [driver, fn = std::move(task_fn), id = agent_id, bus = bus_,
-             weak_record]() mutable -> std::string {
-                try {
-                    auto result = fn(*driver);
-                    if (auto rec = weak_record.lock()) {
-                        rec->state = AgentState::Finished;
-                        rec->finished_steady = std::chrono::steady_clock::now();
-                        rec->finished_at = std::chrono::system_clock::now();
-                        rec->last_error.clear();
-                    }
-                    bus->post(EvAgentFinished{id, result});
-                    return result;
-                } catch (const std::exception &e) {
-                    if (auto rec = weak_record.lock()) {
-                        rec->state = AgentState::Errored;
-                        rec->finished_steady = std::chrono::steady_clock::now();
-                        rec->finished_at = std::chrono::system_clock::now();
-                        rec->last_error = e.what();
-                    }
-                    bus->post(EvAgentError{id, e.what()});
-                    throw;
-                }
-            });
-
-        auto shared_future = future.share();
-        record->result = shared_future;
-
-        {
-            std::lock_guard lock(registry_mutex_);
-            registry_[record->id] = record;
-        }
-
-        return AgentHandle{std::move(agent_id), std::move(driver),
-                           std::move(shared_future)};
-    }
-
-    // Spawna o agente interativo (apenas um por vez normalmente).
-    // Retorna o driver para que a TUI possa injetar mensagens e tokens.
+    AgentHandle attach(std::shared_ptr<AgentRuntime> runtime,
+                       std::optional<std::string> parent = {});
+    AgentHandle spawn_auto(std::string id, AutoDriver::Config cfg,
+                           std::function<std::string(IAgentDriver &)> task,
+                           std::optional<std::string> parent = {});
+    AgentHandle spawn_subagent(std::string id, SubAgentDriver::Config cfg,
+                               std::function<std::string(IAgentDriver &)> task,
+                               std::optional<std::string> parent = {});
     std::shared_ptr<InteractiveDriver>
-    spawn_interactive(std::string agent_id,
-                      std::function<void(IAgentDriver &)> task_fn,
-                      std::optional<std::string> parent_id = std::nullopt) {
+    spawn_interactive(std::string id, std::function<void(IAgentDriver &)> task,
+                      std::optional<std::string> parent = {});
 
-        auto driver = std::make_shared<InteractiveDriver>(bus_, agent_id);
-
-        auto promise = std::make_shared<std::promise<std::string>>();
-        auto shared_future = promise->get_future().share();
-
-        auto record = std::make_shared<ManagedAgentRecord>();
-        record->id = agent_id;
-        record->parent_id = std::move(parent_id);
-        record->driver = driver;
-        record->result = shared_future;
-        record->state = AgentState::Running;
-        record->started_steady = std::chrono::steady_clock::now();
-        record->started_at = std::chrono::system_clock::now();
-
-        {
-            std::lock_guard lock(registry_mutex_);
-            registry_[record->id] = record;
-        }
-
-        std::thread([driver, fn = std::move(task_fn), id = agent_id, bus = bus_,
-                     promise,
-                     weak_record =
-                         std::weak_ptr<ManagedAgentRecord>(record)]() mutable {
-            try {
-                fn(*driver);
-                promise->set_value({});
-                if (auto rec = weak_record.lock()) {
-                    rec->state = AgentState::Finished;
-                    rec->finished_steady = std::chrono::steady_clock::now();
-                    rec->finished_at = std::chrono::system_clock::now();
-                    rec->last_error.clear();
-                }
-                bus->post(EvAgentFinished{id, {}});
-            } catch (const std::exception &e) {
-                promise->set_exception(std::current_exception());
-                if (auto rec = weak_record.lock()) {
-                    rec->state = AgentState::Errored;
-                    rec->finished_steady = std::chrono::steady_clock::now();
-                    rec->finished_at = std::chrono::system_clock::now();
-                    rec->last_error = e.what();
-                }
-                bus->post(EvAgentError{id, e.what()});
-            }
-        }).detach();
-
-        return driver;
-    }
-
-    // Consulta status agregado de um agente
-    std::optional<AgentStatus> status(std::string_view agent_id) const {
-        std::lock_guard lock(registry_mutex_);
-        auto it = registry_.find(std::string(agent_id));
-        if (it == registry_.end())
-            return std::nullopt;
-        return to_status(*it->second);
-    }
-
-    // Lista filhos diretos de um pai
-    std::vector<std::string> children_of(std::string_view parent_id) const {
-        std::vector<std::string> out;
-        std::lock_guard lock(registry_mutex_);
-        for (const auto &[id, rec] : registry_) {
-            if (rec->parent_id && *rec->parent_id == parent_id) {
-                out.push_back(id);
-            }
-        }
-        return out;
-    }
-
-    // Snapshot de todos os agentes conhecidos
-    std::vector<AgentStatus> list() const {
-        std::vector<AgentStatus> out;
-        std::lock_guard lock(registry_mutex_);
-        out.reserve(registry_.size());
-        for (const auto &[_, rec] : registry_) {
-            out.push_back(to_status(*rec));
-        }
-        return out;
-    }
-
-    // Injeta mensagem em um agente existente (bidirecional via driver)
-    bool inject_into(std::string_view agent_id, std::string message) const {
-        std::shared_ptr<IAgentDriver> driver;
-        {
-            std::lock_guard lock(registry_mutex_);
-            auto it = registry_.find(std::string(agent_id));
-            if (it == registry_.end())
-                return false;
-            driver = it->second->driver;
-        }
-        if (!driver)
-            return false;
-        driver->inject(std::move(message));
-        {
-            std::lock_guard lock(registry_mutex_);
-            auto it = registry_.find(std::string(agent_id));
-            if (it != registry_.end()) {
-                it->second->waiting_for_parent = false;
-                it->second->waiting_reason.clear();
-                if (it->second->state == AgentState::Waiting) {
-                    it->second->state = AgentState::Running;
-                }
-            }
-        }
-        return true;
-    }
-
-    bool request_stop(std::string_view agent_id) const {
-        std::shared_ptr<IAgentDriver> driver;
-        {
-            std::lock_guard lock(registry_mutex_);
-            auto it = registry_.find(std::string(agent_id));
-            if (it == registry_.end())
-                return false;
-            driver = it->second->driver;
-        }
-        if (!driver)
-            return false;
-        driver->request_stop();
-        return true;
-    }
+    bool park_agent(std::string_view id, std::string reason = {});
+    bool wake_agent(std::string_view id);
+    std::optional<std::string> waiting_reason(std::string_view id) const;
+    std::optional<AgentStatus> status(std::string_view id) const;
+    std::vector<std::string> children_of(std::string_view parent) const;
+    std::vector<AgentStatus> list() const;
+    bool inject_into(std::string_view id, std::string message) const;
+    bool request_stop(std::string_view id) const;
 
   private:
+    struct Record {
+        AgentStatus status;
+        std::chrono::steady_clock::time_point started =
+            std::chrono::steady_clock::now();
+        std::string reason;
+        std::shared_ptr<IAgentDriver> driver;
+        std::shared_ptr<AgentRuntime> runtime;
+        std::jthread worker;
+    };
+
+    AgentHandle spawn(std::string id, std::shared_ptr<IAgentDriver> driver,
+                      std::function<std::string(IAgentDriver &)> task,
+                      std::optional<std::string> parent);
+    Record &insert(std::string id, std::shared_ptr<IAgentDriver> driver,
+                   std::optional<std::string> parent);
+    Record *find(std::string_view id) const;
+    static AgentStatus snapshot(const Record &record);
+
     std::shared_ptr<AgentEventBus> bus_;
-    mutable std::mutex registry_mutex_;
-    std::unordered_map<std::string, std::shared_ptr<ManagedAgentRecord>>
-        registry_;
+    mutable std::mutex mutex_;
+    std::unordered_map<std::string, std::unique_ptr<Record>> registry_;
+    bool closing_ = false;
 };

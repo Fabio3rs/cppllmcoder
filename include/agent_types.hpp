@@ -77,6 +77,8 @@ struct ToolDecision {
 class IToolConsentProvider {
   public:
     virtual ~IToolConsentProvider() = default;
+    virtual void beginTurn() {}
+    virtual void cancelTurn() {}
     virtual ToolDecision requestToolUse(const ToolInvocationContext &ctx) = 0;
 };
 

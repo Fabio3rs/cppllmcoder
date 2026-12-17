@@ -45,7 +45,8 @@ class BrainStore {
                                std::string_view lua_script,
                                std::string_view stdout_out,
                                std::string_view stderr_hints, int tokens_used,
-                               std::chrono::milliseconds duration);
+                               std::chrono::milliseconds duration,
+                               const LuaStats *stats = nullptr);
     int64_t
     insertPromptLog(std::string_view task_id, std::string_view session_id,
                     std::string_view prompt_type, std::string_view model,

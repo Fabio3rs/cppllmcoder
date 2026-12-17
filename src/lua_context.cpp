@@ -3,7 +3,129 @@
 #include "fs_tools.hpp"
 #include "lua_values.hpp"
 
-LuaContext::LuaContext() {
+#include <algorithm>
+#include <chrono>
+
+namespace {
+using Clock = std::chrono::steady_clock;
+using namespace std::chrono_literals;
+
+struct ExecutionHook;
+thread_local ExecutionHook *current = nullptr;
+
+std::int64_t micros(Clock::duration duration) {
+    return std::chrono::duration_cast<std::chrono::microseconds>(duration)
+        .count();
+}
+
+// Wrap the existing allocator only during the user chunk. Lua supplies a
+// type tag instead of an old size when allocating a fresh object.
+struct ExecutionHook {
+    lua_State *state;
+    LuaStats &stats;
+    const std::function<bool()> &cancelled;
+    const LuaContext::Observer &observer;
+    ExecutionHook *previous = current;
+    lua_Hook hook = lua_gethook(state);
+    int mask = lua_gethookmask(state);
+    int count = lua_gethookcount(state);
+    void *allocator_data = nullptr;
+    lua_Alloc allocator = lua_getallocf(state, &allocator_data);
+    Clock::time_point start = Clock::now();
+    Clock::time_point next_update = start;
+    int until_update = 4096;
+    bool stopping = false;
+    bool observing = true;
+
+    static void *allocate(void *data, void *ptr, size_t old_size, size_t size) {
+        auto &self = *static_cast<ExecutionHook *>(data);
+        const auto old = ptr ? static_cast<std::int64_t>(old_size) : 0;
+        auto *result = self.allocator(self.allocator_data, ptr, old_size, size);
+        if (result || size == 0) {
+            auto &s = self.stats;
+            const auto delta = static_cast<std::int64_t>(size) - old;
+            s.memory += delta;
+            if (delta < 0)
+                s.released_bytes -= delta;
+            s.peak_memory = std::max(s.peak_memory, s.memory);
+        }
+        return result;
+    }
+
+    void publish(bool force) noexcept {
+        const auto now = Clock::now();
+        stats.elapsed_us = micros(now - start);
+        if (observer && observing && (force || now >= next_update)) {
+            next_update = now + 100ms;
+            try {
+                observer(stats);
+            } catch (...) {
+                // An observer failure must not unwind through the Lua hook.
+                observing = false;
+            }
+        }
+    }
+
+    static void tick(lua_State *vm, lua_Debug *) {
+        auto &self = *current;
+        auto &s = self.stats;
+        s.instructions += self.stopping ? 1 : s.interval;
+        self.until_update -= s.interval;
+        if (self.until_update <= 0 || self.stopping) {
+            self.until_update = 4096;
+            if (self.stopping || (self.cancelled && self.cancelled())) {
+                self.stopping = true;
+                // Sticky across pcall/xpcall, including their error handlers.
+                lua_sethook(vm, tick, LUA_MASKCOUNT, 1);
+                lua_pushliteral(vm, "turn cancelled");
+                lua_error(vm);
+            }
+            if (self.observer)
+                self.publish(false);
+        }
+    }
+
+    ExecutionHook(lua_State *vm, LuaStats &output,
+                  const std::function<bool()> &check,
+                  const LuaContext::Observer &observe)
+        : state(vm), stats(output), cancelled(check), observer(observe) {
+        current = this;
+        stats.running = true;
+        stats.memory_before = stats.memory = stats.peak_memory =
+            static_cast<std::int64_t>(lua_gc(vm, LUA_GCCOUNT)) * 1024 +
+            lua_gc(vm, LUA_GCCOUNTB);
+        lua_setallocf(vm, allocate, this);
+        lua_sethook(vm, tick, LUA_MASKCOUNT, stats.interval);
+        publish(true);
+    }
+
+    ~ExecutionHook() {
+        lua_sethook(state, hook, mask, count);
+        lua_setallocf(state, allocator, allocator_data);
+        current = previous;
+        stats.running = false;
+        publish(true);
+    }
+};
+
+struct ToolTimer {
+    ExecutionHook *meter = current;
+    Clock::time_point start = Clock::now();
+
+    ToolTimer() {
+        if (meter) {
+            ++meter->stats.tool_calls;
+            meter->publish(true);
+        }
+    }
+    ~ToolTimer() {
+        if (meter)
+            meter->stats.tool_us += micros(Clock::now() - start);
+    }
+};
+} // namespace
+
+LuaContext::LuaContext(LuaMetering mode) : mode_(mode) {
     // Abrimos apenas o essencial para economizar tokens e ganhar segurança
     lua.open_libraries(sol::lib::base, sol::lib::string, sol::lib::table,
                        sol::lib::math);
@@ -18,6 +140,22 @@ LuaContext::LuaContext() {
         }));
     setup_sandbox();
     sandbox_env["_G"] = sandbox_env;
+    auto vm = lua.create_table();
+    vm.set_function("instructions",
+                    [] { return current ? current->stats.instructions : 0; });
+    vm.set_function("stats", [](sol::this_state state) {
+        if (!current)
+            return sol::state_view(state).create_table();
+        auto s = current->stats;
+        s.elapsed_us = micros(Clock::now() - current->start);
+        return sol::state_view(state).create_table_with(
+            "instructions", s.instructions, "interval", s.interval, "memory",
+            s.memory, "memory_before", s.memory_before, "peak_memory",
+            s.peak_memory, "released_bytes", s.released_bytes, "elapsed_us",
+            s.elapsed_us, "tool_calls", s.tool_calls, "tool_us", s.tool_us,
+            "ips", s.instructionsPerSecond());
+    });
+    sandbox_env["vm"] = vm;
     mcp_handles = lua.create_table();
 }
 
@@ -57,6 +195,7 @@ void LuaContext::bindTools(
             sol::variadic_results values;
             ToolResult result;
             try {
+                ToolTimer timer;
                 result =
                     invoker ? invoker(meta, *tool, va, s) : tool->invoke(va, s);
             } catch (const std::exception &ex) {
@@ -178,11 +317,22 @@ void LuaContext::refreshMcp(const ToolRegistry &registry) {
 }
 
 std::expected<std::string, std::string>
-LuaContext::execute(std::string_view code) {
-    auto result = lua.safe_script(code, sandbox_env, sol::script_pass_on_error);
+LuaContext::execute(std::string_view code,
+                    const std::function<bool()> &cancelled,
+                    const Observer &observe) {
+    stats_ = {};
+    stats_.interval = static_cast<int>(mode_);
+    if (cancelled && cancelled())
+        return std::unexpected("turn cancelled");
+    auto result = [&] {
+        ExecutionHook hook(lua, stats_, cancelled, observe);
+        return lua.safe_script(code, sandbox_env, sol::script_pass_on_error);
+    }();
 
     if (checkpoint)
         checkpoint();
+    if (cancelled && cancelled())
+        return std::unexpected("turn cancelled");
     if (!result.valid()) {
         sol::error err = result;
         return std::unexpected(err.what());

@@ -1,5 +1,6 @@
 #pragma once
 
+#include "lua_stats.hpp"
 #include <cstddef>
 #include <map>
 #include <string>
@@ -25,6 +26,7 @@ struct Options {
     int max_tokens = 0;
     int seed = -1;                   // -1 indica aleatório
     std::string session_id_override; // Permite replays ou uso determinístico
+    LuaMetering lua_metering = LuaMetering::Normal;
     ToolMode tool_mode = ToolMode::Tagged;
     bool supports_tool_role = true; // Legacy tagged mode only.
     bool list_sessions = false;      // Lista sessões persistidas e sai

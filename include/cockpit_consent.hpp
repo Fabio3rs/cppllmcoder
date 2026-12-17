@@ -30,12 +30,12 @@ class CockpitConsentProvider : public IToolConsentProvider {
         auto_approve_ = v;
     }
 
-    void beginTurn() {
+    void beginTurn() override {
         std::lock_guard lock(mutex_);
         cancelled_ = false;
     }
 
-    void cancelTurn() {
+    void cancelTurn() override {
         std::lock_guard lock(mutex_);
         cancelled_ = true;
         cv_.notify_all();

@@ -54,7 +54,7 @@ Agent::Agent(const app::Options &opts, std::shared_ptr<ToolRegistry> tools,
              std::shared_ptr<IExecutionLogger> logger,
              std::shared_ptr<IStatsRecorder> stats,
              std::shared_ptr<DoneTaskSignal> done)
-    : options(opts), tool_registry(std::move(tools)),
+    : luaContext(opts.lua_metering), options(opts), tool_registry(std::move(tools)),
       prompt_manager(std::move(prompts)), consent_provider(std::move(consent)),
       execution_logger(std::move(logger)), stats_recorder(std::move(stats)),
       done_task_signal(std::move(done)) {
@@ -115,6 +115,16 @@ Agent::Agent(const app::Options &opts, std::shared_ptr<ToolRegistry> tools,
                     session_info.model_version, prompt_text, "", 0, 0,
                     std::chrono::milliseconds{0});
             }
+            struct RestoreActivity {
+                IAgentDriver *driver;
+                ~RestoreActivity() {
+                    if (driver)
+                        driver->on_activity(AgentActivity::ExecutingLua);
+                }
+            } restore{executing_driver};
+            if (executing_driver)
+                executing_driver->on_activity(AgentActivity::WaitingForApproval,
+                                              meta.name);
             const auto consent_start = std::chrono::steady_clock::now();
             auto decision = evaluate_tool_consent(ctx);
             const auto consent_end = std::chrono::steady_clock::now();
@@ -134,6 +144,13 @@ Agent::Agent(const app::Options &opts, std::shared_ptr<ToolRegistry> tools,
                     "argument modification not supported with lua args");
             }
             const auto start = std::chrono::steady_clock::now();
+            if (executing_driver) {
+                if (executing_driver->stop_requested())
+                    return std::unexpected(
+                        ToolFailure("turn cancelled", "cancelled"));
+                executing_driver->on_activity(AgentActivity::ExecutingTool,
+                                              meta.name);
+            }
             auto result = tool.invoke(va, s);
             const auto end = std::chrono::steady_clock::now();
             const auto duration =
@@ -240,6 +257,14 @@ std::string Agent::run_step(std::string_view input, IAgentDriver &driver,
 
     const auto now = now_system();
 
+    const auto token = driver.turnToken();
+    if (token.stop_possible() && consent_provider)
+        consent_provider->beginTurn();
+    std::stop_callback cancel(token, [this] {
+        if (consent_provider)
+            consent_provider->cancelTurn();
+    });
+
     if (history.empty()) {
         // System prompt é o primeiro
         auto tools = tool_registry->topKDocs("", 16);
@@ -319,6 +344,9 @@ std::string Agent::run_step(std::string_view input, IAgentDriver &driver,
             add_to_history(injected_msg);
         }
 
+        if (driver.stop_requested())
+            break;
+        driver.on_inference_start();
         iterations++;
 
         auto req = llm::buildRequest(options, messages_cache);
@@ -382,7 +410,17 @@ std::string Agent::run_step(std::string_view input, IAgentDriver &driver,
 
         {
             const auto lua_start = now_steady();
-            auto lua_result = luaContext.execute(action.lua_code);
+            driver.on_activity(AgentActivity::ExecutingLua);
+            auto lua_result = [&] {
+                struct ResetDriver {
+                    IAgentDriver *&slot;
+                    ~ResetDriver() { slot = nullptr; }
+                } reset{executing_driver};
+                executing_driver = &driver;
+                return luaContext.execute(
+                    action.lua_code, [&] { return driver.stop_requested(); },
+                    [&](const LuaStats &sample) { driver.on_lua_stats(sample); });
+            }();
             const auto lua_end = now_steady();
             const auto lua_duration = elapsed_ms(lua_start, lua_end);
 
@@ -416,7 +454,7 @@ std::string Agent::run_step(std::string_view input, IAgentDriver &driver,
                         std::chrono::milliseconds{0}, success, summary);
                     brain_store->insertExecutionLog(
                         "", session_info.id, action.lua_code, summary,
-                        success ? "" : summary, 0, lua_duration);
+                        success ? "" : summary, 0, lua_duration, &luaContext.lastStats());
                 }
 
                 if (execution_logger) {

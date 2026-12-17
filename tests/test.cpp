@@ -27,8 +27,7 @@ TEST(MockOpenAIServer, ChatCompletionDefaultEcho) {
         return;
     }
 
-    auto &openai =
-        openai::start("dummy-key", "", false, server.baseUrl() + "/v1/");
+    openai::OpenAI openai{"dummy-key", "", false, server.baseUrl() + "/v1/"};
     if (server.port() <= 0) {
         GTEST_SKIP() << "mock server not available";
         return;
@@ -55,8 +54,7 @@ TEST(MockOpenAIServer, EmbeddingDefaultShape) {
         return;
     }
 
-    auto &openai =
-        openai::start("dummy-key", "", false, server.baseUrl() + "/v1/");
+    openai::OpenAI openai{"dummy-key", "", false, server.baseUrl() + "/v1/"};
     if (server.port() <= 0) {
         GTEST_SKIP() << "mock server not available";
         return;

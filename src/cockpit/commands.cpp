@@ -1,4 +1,5 @@
 #include "commands.hpp"
+#include "agent_runtime.hpp"
 #include "model.hpp"
 #include <algorithm>
 #include <format>
@@ -28,6 +29,27 @@ void Commands::submit() {
         cockpit.current_action =
             stop_turn() ? "Stopping agent..." : "No active turn";
         discardExpiredApprovals();
+    } else if (runtime && (submitted == "/status" || submitted == "/queue")) {
+        auto status = runtime->snapshot();
+        cockpit.current_action =
+            std::format("{} · turn {} · inference {} · {} queued",
+                        activityName(status.activity), status.turn_id,
+                        status.inference_id, status.pending);
+        if (submitted == "/queue") {
+            for (const auto &msg : runtime->pending())
+                model.pushLog(LogKind::Agent,
+                              std::format("#{} {}", msg.id, msg.content));
+            model.rebuildLogs();
+            cockpit.selected_tab = 5;
+        }
+    } else if (runtime && (submitted.starts_with("/queue ") ||
+                           submitted.starts_with("/interrupt "))) {
+        const auto mode = submitted.starts_with("/queue ")
+                              ? DeliveryMode::Enqueue
+                              : DeliveryMode::Interrupt;
+        if (!runtime->sendMessage(submitted.substr(submitted.find(' ') + 1),
+                                  mode))
+            cockpit.input_value = submitted;
     } else if (submitted == "/stats") {
         cockpit.current_action = std::format(
             "{} tokens, {} tasks, {} pointers, {} pending approvals",
@@ -126,13 +148,6 @@ void Commands::decideNext(bool allow) {
             (allow ? "Tool approved: " : "Tool denied: ") + approval.title;
         model.pushLog(LogKind::Agent, cockpit.current_action);
         model.rebuildLogs();
-    } else {
-        auto &turns = cockpit.pending_turns;
-        auto it =
-            std::ranges::find(turns, approval.action_id,
-                              [](const auto &turn) { return turn.first; });
-        if (it != turns.end() && (!allow || start_turn(it->second)))
-            turns.erase(it);
     }
 }
 

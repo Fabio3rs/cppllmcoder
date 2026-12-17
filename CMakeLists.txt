@@ -162,7 +162,7 @@ filter_out(EXCLUDE_FILES SOURCES)
 message(STATUS "Sources: ${SOURCES}")
 
 add_library(cppllmcoder_lib STATIC ${SOURCES})
-target_include_directories(cppllmcoder_lib PUBLIC ${LUA_INCLUDE_DIR})
+target_include_directories(cppllmcoder_lib SYSTEM PUBLIC ${LUA_INCLUDE_DIR})
 target_link_libraries(cppllmcoder_lib PUBLIC SQLite::SQLite3 sqlite_vec ${LUA_LIBRARIES} sol2::sol2 openai-cpp ftxui::screen
     ftxui::dom
     ftxui::component

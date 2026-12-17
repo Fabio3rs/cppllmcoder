@@ -77,6 +77,7 @@ class Agent {
     MessageRole current_role = MessageRole::User;
 
     // --- Infraestrutura ---
+    IAgentDriver *executing_driver = nullptr;
     LuaContext luaContext;                       // Executor de scripts
     app::Options options;                        // Configs (model, db_path)
     std::shared_ptr<ToolRegistry> tool_registry; // Registro de tools

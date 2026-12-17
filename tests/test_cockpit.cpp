@@ -286,3 +286,35 @@ TEST(Cockpit, TabReachesComposerWithoutChangingTabsAndEnterSubmits) {
     EXPECT_TRUE(root->OnEvent(Event::TabReverse));
     EXPECT_EQ(model.state.selected_tab, 0);
 }
+
+TEST(Cockpit, CorrelatesMessagesInferencesAndToolResultsAcrossTurns) {
+    cockpit::Model model;
+    const std::vector<AgentEvent> events{
+        EvMessageConsumed{"main", 1, 10, "first"},
+        EvInferenceStarted{"main", 1, 1},
+        EvToken{"main", "return 42"},
+        EvTurnComplete{"main", "return 42"},
+        EvToolCall{"main", "lua", "", true, "42"},
+        EvMessageConsumed{"main", 1, 11, "explain"},
+        EvInferenceStarted{"main", 1, 2},
+        EvTurnComplete{"main", "answer without deltas"},
+        EvRuntimeTurnEnded{"main", 1, false, ""},
+        EvMessageConsumed{"main", 2, 12, "next"},
+        EvInferenceStarted{"main", 2, 1},
+        EvToken{"main", "partial"},
+        EvRetry{"main", 1},
+        EvToken{"main", "final"},
+        EvTurnComplete{"main", "final"},
+        EvRuntimeTurnEnded{"main", 2, false, ""}};
+    model.applyEvents(events);
+    const auto &chat = model.state.conversation;
+    ASSERT_EQ(chat.size(), 7U);
+    EXPECT_EQ(chat[1].text, "return 42\n");
+    EXPECT_EQ(chat[2].turn_id, 1U);
+    EXPECT_EQ(chat[2].inference_id, 1U);
+    EXPECT_EQ(chat[3].message_id, 11U);
+    EXPECT_EQ(chat[4].text, "answer without deltas\n");
+    EXPECT_EQ(chat[4].inference_id, 2U);
+    EXPECT_EQ(chat[6].text, "final\n");
+    EXPECT_EQ(chat[6].turn_id, 2U);
+}

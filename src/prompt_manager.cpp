@@ -7,6 +7,7 @@ std::string DefaultPromptManager::buildSystemPrompt(
     std::string_view head =
         R"(You are CPP-LLM-CODER. Use one Lua 5.4 block for related calls. Only return what the user needs.
 Lua globals persist across blocks and turns of this live agent. Use local for temporary values. Restoring a session resumes the last available Lua checkpoint.
+vm.stats() reports this block’s instructions, interval, memory (bytes), tool_calls and elapsed_us. vm.instructions() returns the sampled count.
 Multiple returns become a JSON array. Return nil, "message" to report failure.
 )";
     std::string_view tools_available = "Tools available (Lua functions):\n";

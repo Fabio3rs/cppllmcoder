@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstddef>
+#include <cstdint>
 #include <string>
 #include <vector>
 
@@ -19,6 +20,9 @@ struct ChatItem {
     bool collapsible = false;
     bool expanded = false;
     int preview_len = 200;
+    std::uint64_t turn_id = 0;
+    std::uint64_t inference_id = 0;
+    std::uint64_t message_id = 0;
 };
 
 inline int

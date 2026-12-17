@@ -12,31 +12,72 @@ void Model::applyEvents(std::span<const AgentEvent> events) {
     for (const auto &ev : events) {
         std::visit(
             Overloaded{
-                [&](const EvToken &tok) {
-                    if (state.conversation.empty() ||
-                        state.conversation.back().role != ChatRole::Assistant) {
-                        ChatItem item{};
-                        item.role = ChatRole::Assistant;
-                        item.agent_id = tok.agent_id;
-                        state.conversation.push_back(std::move(item));
-                    }
-                    state.conversation.back().agent_id = tok.agent_id;
-                    state.conversation.back().text += tok.text;
-                    state.current_action = "Streaming response...";
+                [&](const EvRuntimeChanged &) {},
+                [&](const EvMessageConsumed &msg) {
+                    ChatItem item{ChatRole::User, "", msg.content,
+                                  msg.agent_id};
+                    item.turn_id = msg.turn_id;
+                    item.message_id = msg.message_id;
+                    state.conversation.push_back(std::move(item));
                     state.selected_chat =
-                        static_cast<int>(state.conversation.size() - 1);
+                        static_cast<int>(state.conversation.size()) - 1;
+                },
+                [&](const EvInferenceStarted &start) {
+                    ChatItem item{ChatRole::Assistant, "", "", start.agent_id};
+                    item.turn_id = start.turn_id;
+                    item.inference_id = start.inference_id;
+                    state.conversation.push_back(std::move(item));
+                    state.current_action = "Generating...";
+                },
+                [&](const EvRuntimeTurnEnded &end) {
+                    state.current_action = end.cancelled ? "Turn cancelled"
+                                           : end.error.empty()
+                                               ? "Turn complete"
+                                               : "Agent error: " + end.error;
+                    pushLog(end.error.empty() ? LogKind::Agent : LogKind::Error,
+                            state.current_action);
+                },
+                [&](const EvToken &tok) {
+                    auto index = findLatestConversationIndexForAgent(
+                        state.conversation, tok.agent_id);
+                    if (index < 0 ||
+                        state.conversation[static_cast<size_t>(index)]
+                            .collapsible) {
+                        state.conversation.push_back(
+                            {ChatRole::Assistant, "", "", tok.agent_id});
+                        index = static_cast<int>(state.conversation.size()) - 1;
+                    }
+                    state.conversation[static_cast<size_t>(index)].text +=
+                        tok.text;
+                    state.current_action = "Streaming response...";
+                    state.selected_chat = index;
                 },
                 [&](const EvTurnComplete &done) {
-                    if (!state.conversation.empty()) {
-                        state.conversation.back().text += "\n";
+                    auto index = findLatestConversationIndexForAgent(
+                        state.conversation, done.agent_id);
+                    if (index >= 0) {
+                        auto &text =
+                            state.conversation[static_cast<size_t>(index)].text;
+                        if (text.empty())
+                            text = done.full_response;
+                        text += "\n";
                     }
-                    state.current_action = "Turn complete";
+                    state.current_action = "Inference complete";
                     pushLog(LogKind::LLM,
-                            "Agent turn complete (" + done.agent_id + ")");
+                            "Inference complete (" + done.agent_id + ")");
                 },
                 [&](const EvToolCall &tool) {
                     ChatItem item{};
                     item.role = ChatRole::Tool;
+                    item.agent_id = tool.agent_id;
+                    const auto index = findLatestConversationIndexForAgent(
+                        state.conversation, tool.agent_id);
+                    if (index >= 0) {
+                        const auto &source =
+                            state.conversation[static_cast<size_t>(index)];
+                        item.turn_id = source.turn_id;
+                        item.inference_id = source.inference_id;
+                    }
                     item.title = "[" + tool.tool_name + "] " +
                                  (tool.success ? "✓" : "✗") + " " +
                                  std::to_string(tool.summary.size()) + " bytes";

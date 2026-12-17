@@ -179,16 +179,62 @@ the message editor. Arrow keys change the selected tab or list item. Press
 | --- | --- |
 | `/approve`, `/deny` | Decide the next pending request. Requests expire after 120 seconds. |
 | `/inject P_42` | Queue the source and summary of a pointer listed in Pointers for the next model request. |
-| `/stop` | Cancel the current turn, including pending approval or HTTP streaming. A tool already running may finish first. |
+| `/queue <message>` | Reserve a separate turn after the current one. |
+| `/queue` | List pending messages in the Logs tab. |
+| `/status` | Show the current activity, turn, inference and queue size. |
+| `/interrupt <message>` | Cancel the current turn and prioritize this message. |
+| `/stop` | Cancel the active turn, including approval, streaming and Lua loops. Keep pending messages. A blocking native call may finish first. |
 | `/stats` | Show tokens, tasks, pointers and pending approvals. |
 | `/mode ask`, `/mode guide` | Require operator approval. |
 | `/mode agent`, `/mode yolo` | Enable automatic approval. |
+
+Send a message while the agent is working to include it before the next
+inference. If the current turn finishes first, the message starts another turn.
+The same applies to injected pointers. The cockpit adds messages to the chat
+when the agent consumes them. Pending messages live in memory until consumed
+or the process exits. Closing the cockpit cancels the turn and joins the worker.
 
 The cockpit handles slash commands locally and reports unknown commands.
 The agent keeps up to 512 messages in context, including the initial system
 prompt. The interface retains up to 512 chat items and 1,000 local log entries.
 SQLite keeps the persisted session history. Restoring a session counts tokens
 across the entire session.
+
+### Lua telemetry
+
+The F2 inspector shows the current Lua block or the last completed block.
+The same measurements are saved in SQLite in `execution_logs`. Instrumentation
+is passive. No instruction, memory or time limit is applied.
+
+Both `cppllmcoder` and `mcp_lua` accept `--lua-metering`.
+
+| Mode | Hook interval | Count |
+| --- | ---: | --- |
+| `normal` (default) | 4,096 | Approximate |
+| `profiling` | 128 | Approximate |
+| `precise` | 1 | Every instruction observed by the Lua debug hook |
+
+```lua
+local total = 0
+for i = 1, 10000 do total = total + i end
+local s = vm.stats()
+return total, s.instructions, s.memory, s.tool_calls
+```
+
+`vm.instructions()` reads the same counter without building a table. Counts
+start over with each block. Only complete sampling intervals are counted.
+For example, zero in normal mode can mean fewer than 4,096 instructions.
+A reading from inside the script excludes instructions executed after that
+reading. Use `mcp_lua --stats` to see final measurements on stderr.
+
+`vm.stats()` also includes `interval`, `memory_before`, `peak_memory`,
+`released_bytes`, `elapsed_us`, `tool_us` and `ips`. Memory values measure
+the Lua heap in bytes, including globals retained from earlier blocks.
+Released bytes include frees and allocation shrinkage. Native tool memory
+is outside this measurement. Tool time includes approval and dispatch.
+Throughput uses elapsed time minus tool time. Elapsed time includes loading
+the chunk and excludes checkpointing and output serialization. Existing
+`duration_ms` still measures the entire execution. Old rows have NULL metrics.
 
 ### Lua session checkpoints
 
@@ -347,7 +393,7 @@ composer. Edit it and press Enter to confirm. You can also type directly.
 ```
 
 Only the operator can run these local commands. Listing stays available
-during turns. Changes run between turns and block new turns until complete.
+during turns. Changes require an idle agent and an empty mailbox. Chat submitted during a change waits for it to finish.
 A busy cockpit keeps the command in the composer for manual resubmission.
 HTTP requires `ENABLE_MCP_HTTP=ON`. Restart starts a new stdio child or
 reconnects the HTTP client. The remote HTTP service keeps running.

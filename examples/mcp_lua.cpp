@@ -11,7 +11,7 @@
 
 int main(int argc, char **argv) try {
     constexpr std::array options{
-        app::kWorkdirOption, app::kMcpStdioOption,
+        app::kWorkdirOption, app::kMcpStdioOption, app::kLuaMeteringOption,
 #ifdef CPPLLMCODER_MCP_HTTP
         app::kMcpHttpOption,
 #endif
@@ -69,7 +69,7 @@ int main(int argc, char **argv) try {
         registerFilesystemTools(registry, parsed.config->workdir);
     }
     registerMcpTools(registry, servers);
-    LuaContext lua;
+    LuaContext lua(parsed.config->lua_metering);
     std::size_t calls = 0, fs_calls = 0;
     lua.bindTools(registry, [&calls, &fs_calls](const ToolMetadata &meta,
                                                 const ITool &tool,
@@ -86,9 +86,15 @@ int main(int argc, char **argv) try {
     if (parsed.config->verbose) {
         const std::chrono::duration<double, std::milli> elapsed =
             std::chrono::steady_clock::now() - start;
+        const auto &s = lua.lastStats();
         std::cerr << "lua_bytes=" << code.size() << " calls=" << calls
                   << " fs_calls=" << fs_calls
-                  << " elapsed_ms=" << elapsed.count() << '\n';
+                  << " elapsed_ms=" << elapsed.count()
+                  << " instructions=" << s.instructions
+                  << " interval=" << s.interval
+                  << " memory_bytes=" << s.memory
+                  << " peak_memory_bytes=" << s.peak_memory
+                  << " tool_us=" << s.tool_us << '\n';
     }
     if (!result)
         throw std::runtime_error(result.error());

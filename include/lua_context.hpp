@@ -1,5 +1,6 @@
 #pragma once
 #include "agent_types.hpp"
+#include "lua_stats.hpp"
 #include <expected>
 #include <functional>
 #include <optional>
@@ -9,11 +10,15 @@
 
 class LuaContext {
   public:
-    LuaContext();
+    explicit LuaContext(LuaMetering mode = LuaMetering::Normal);
+    using Observer = std::function<void(const LuaStats &)>;
+    const LuaStats &lastStats() const { return stats_; }
     ~LuaContext() = default;
 
     // Executa um bloco de código vindo do LLM
-    std::expected<std::string, std::string> execute(std::string_view code);
+    std::expected<std::string, std::string>
+    execute(std::string_view code, const std::function<bool()> &cancelled = {},
+            const Observer &observe = {});
 
     // Update MCP dispatch without replacing the environment or its globals.
     void refreshMcp(const ToolRegistry &registry);
@@ -43,6 +48,8 @@ class LuaContext {
     luaVariadicToJson(sol::variadic_args va, sol::this_state s);
 
   private:
+    LuaMetering mode_;
+    LuaStats stats_;
     sol::state lua;
     sol::environment sandbox_env;
     sol::table mcp_errors; // Weak keys, shared with the compact Lua wrappers.

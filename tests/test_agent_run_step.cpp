@@ -1,6 +1,7 @@
 #include <gtest/gtest.h>
 
 #include "agent.hpp"
+#include "agent_runtime.hpp"
 #ifdef CPPLLMCODER_MCP
 #include "fs_tools.hpp"
 #include "mcp_tools.hpp"
@@ -653,4 +654,124 @@ TEST(AgentRunStep, ResponsesUsesRawLuaAndCorrelatesItsResult) {
     EXPECT_EQ(output.at("type"), "custom_tool_call_output");
     EXPECT_EQ(output.at("call_id"), "call_1");
     EXPECT_EQ(output.at("output"), "42");
+}
+
+TEST(AgentRuntime, StreamingInjectionFollowsLuaOutputInEveryProtocol) {
+    using namespace std::chrono_literals;
+    using Mode = app::ToolMode;
+    for (auto mode : {Mode::Tagged, Mode::ChatFunction, Mode::ChatCustom,
+                      Mode::Responses}) {
+        SCOPED_TRACE(static_cast<int>(mode));
+        std::promise<void> streaming, release, done;
+        auto resume = release.get_future().share();
+        std::vector<json> requests;
+        test_support::MockOpenAIServer server;
+        server.setChatStreamHandler([&](const json &body,
+                                        httplib::Response &res) {
+            requests.push_back(body);
+            const bool first = requests.size() == 1;
+            const std::string code =
+                "saved = 40\nif saved then return saved + 2 end";
+            json event;
+            if (mode == Mode::Responses) {
+                json item =
+                    first
+                        ? json{{"type", "custom_tool_call"},
+                               {"call_id", "call_id_1"},
+                               {"name", "lua"},
+                               {"input", code}}
+                        : json::parse(
+                              R"({"type":"message","role":"assistant","content":[{"type":"output_text","text":"done"}]})");
+                event = {{"type", "response.completed"},
+                         {"response",
+                          {{"status", "completed"},
+                           {"output", json::array({item})}}}};
+            } else {
+                auto &choice = event["choices"][0];
+                choice["finish_reason"] = "stop";
+                if (!first || mode == Mode::Tagged) {
+                    choice["delta"]["content"] =
+                        first ? "<code>" + code + "</code>" : "done";
+                } else {
+                    const bool fn = mode == Mode::ChatFunction;
+                    const std::string type = fn ? "function" : "custom";
+                    auto &call = choice["delta"]["tool_calls"][0];
+                    call = {{"index", 0}, {"id", "call_id_1"}, {"type", type}};
+                    call[type]["name"] = "lua";
+                    call[type][fn ? "arguments" : "input"] =
+                        fn ? json{{"code", code}}.dump() : code;
+                    choice["finish_reason"] = "tool_calls";
+                }
+            }
+            const std::string payload =
+                "data: " + event.dump() + "\n\n" +
+                (mode == Mode::Responses ? "" : "data: [DONE]\n\n");
+            res.set_chunked_content_provider(
+                "text/event-stream",
+                [&, first, payload](size_t, httplib::DataSink &sink) {
+                    sink.write(payload.data(), 8);
+                    if (first) {
+                        streaming.set_value();
+                        resume.wait();
+                    }
+                    sink.write(payload.data() + 8, payload.size() - 8);
+                    sink.done();
+                    return true;
+                });
+        });
+        server.start();
+        ASSERT_GT(server.port(), 0);
+        auto opts = make_opts(":memory:", server.baseUrl() + "/v1/");
+        opts.max_iterations = 2;
+        opts.tool_mode = mode;
+        Agent agent(opts, std::make_shared<NullToolRegistry>(),
+                    std::make_shared<DefaultPromptManager>(),
+                    std::make_shared<AllowAllConsent>(),
+                    std::make_shared<NullLogger>(),
+                    std::make_shared<CounterStats>());
+        openai::OpenAI client{"dummy", "", false, opts.endpoint};
+        auto bus = std::make_shared<AgentEventBus>();
+        AgentRuntime runtime(bus, "main",
+                             [&](std::string_view input, IAgentDriver &driver) {
+                                 agent.run_step(input, driver, client);
+                                 done.set_value();
+                             });
+        runtime.sendMessage("compute");
+        EXPECT_EQ(streaming.get_future().wait_for(5s),
+                  std::future_status::ready);
+        runtime.sendMessage("also explain");
+        release.set_value();
+        EXPECT_EQ(done.get_future().wait_for(5s), std::future_status::ready);
+        runtime.requestShutdown();
+        runtime.join();
+        server.stop();
+        ASSERT_EQ(requests.size(), 2U);
+        const auto &items =
+            requests.back().at(mode == Mode::Responses ? "input" : "messages");
+        ASSERT_GE(items.size(), 3U);
+        const auto &history = agent.get_history();
+        ASSERT_GE(history.size(), 3U);
+        const auto &injected = history[history.size() - 2];
+        const auto &tool = history[history.size() - 3];
+        EXPECT_EQ(injected.content, "also explain");
+        EXPECT_EQ(tool.content, "42");
+        const auto wireText = [mode](const Message &msg) {
+            return mode == Mode::Tagged ? msg.content + "\n<id>" +
+                                              std::to_string(msg.id) + "</id>\n"
+                                        : msg.content;
+        };
+        EXPECT_EQ(items.back().at("content"), wireText(injected));
+        const auto &output = items[items.size() - 2];
+        EXPECT_EQ(output.at(mode == Mode::Responses ? "output" : "content"),
+                  wireText(tool));
+        if (mode != Mode::Tagged) {
+            EXPECT_EQ(
+                output.at(mode == Mode::Responses ? "call_id" : "tool_call_id"),
+                "call_id_1");
+        }
+        EXPECT_EQ(runtime.snapshot().turn_id, 1U);
+        EXPECT_EQ(runtime.snapshot().inference_id, 2U);
+        EXPECT_EQ(agent.get_lua_context().execute("return saved").value(),
+                  "40");
+    }
 }

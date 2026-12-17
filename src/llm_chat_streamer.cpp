@@ -90,6 +90,8 @@ ModelReply ChatStreamer::streamReply(nlohmann::json request, IAgentDriver &drive
 
         // ── Success ─────────────────────────────────────────────────────────
         if (!saw_error) {
+            if (response_buf.empty() && responses)
+                response_buf = result.text + result.code;
             driver.on_turn_complete(response_buf);
             if (usage_out && got_usage) {
                 *usage_out = local_usage;
@@ -113,6 +115,7 @@ ModelReply ChatStreamer::streamReply(nlohmann::json request, IAgentDriver &drive
                     ? "[auth/config] "
                 : is_last_attempt ? "[retry exhausted] "
                                   : "[error] ";
+            driver.on_inference_failed(prefix + last_error.message);
             driver.on_token(prefix + last_error.message);
             driver.on_turn_complete(response_buf);
             result.text = std::move(response_buf);

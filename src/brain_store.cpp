@@ -2,6 +2,7 @@
 
 #include "db_schema_sql.hpp"
 #include "exe_path_utils.hpp"
+#include <algorithm>
 #include <filesystem>
 #include <nlohmann/json.hpp>
 #include <stdexcept>
@@ -97,6 +98,24 @@ BrainStore BrainStore::open(const std::string &path, bool enable_vector) {
     db.exec("CREATE TABLE IF NOT EXISTS message_protocol ("
             "message_id INTEGER PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE,"
             "payload TEXT NOT NULL)");
+    // Older sessions have no telemetry. Keep their values NULL rather
+    // than attributing zero instructions to past executions.
+    const auto hasColumn = [&](const char *name) {
+        return sqlite3_table_column_metadata(db.get(), "main", "execution_logs",
+            name, nullptr, nullptr, nullptr, nullptr, nullptr) == SQLITE_OK;
+    };
+    constexpr const char *columns[] = {
+        "instruction_count", "instruction_interval", "memory_before_bytes",
+        "memory_after_bytes", "peak_memory_bytes", "released_bytes",
+        "elapsed_us", "tool_call_count", "tool_duration_us"};
+    if (!std::ranges::all_of(columns, hasColumn)) {
+        db.exec("BEGIN IMMEDIATE");
+        for (auto name : columns)
+            if (!hasColumn(name))
+                db.exec(std::string("ALTER TABLE execution_logs ADD COLUMN ") +
+                        name + " INTEGER");
+        db.exec("COMMIT");
+    }
     return BrainStore(std::move(db));
 }
 
@@ -426,19 +445,19 @@ int64_t BrainStore::insertToolInvocation(
     return db_.lastInsertRowId();
 }
 
-int64_t BrainStore::insertExecutionLog(std::string_view task_id,
-                                       std::string_view session_id,
-                                       std::string_view lua_script,
-                                       std::string_view stdout_out,
-                                       std::string_view stderr_hints,
-                                       int tokens_used,
-                                       std::chrono::milliseconds duration) {
+int64_t BrainStore::insertExecutionLog(
+    std::string_view task_id, std::string_view session_id,
+    std::string_view lua_script, std::string_view stdout_out,
+    std::string_view stderr_hints, int tokens_used,
+    std::chrono::milliseconds duration, const LuaStats *stats) {
     if (!stmt_insert_execution_log_.has_value()) {
         stmt_insert_execution_log_.emplace(db_.prepare(
             R"sql(
             INSERT INTO execution_logs
-            (task_id, session_id, lua_script, stdout_output, stderr_hints, tokens_used, duration_ms)
-            VALUES (?, ?, ?, ?, ?, ?, ?);
+            (task_id, session_id, lua_script, stdout_output, stderr_hints, tokens_used, duration_ms,
+             instruction_count, instruction_interval, memory_before_bytes, memory_after_bytes,
+             peak_memory_bytes, released_bytes, elapsed_us, tool_call_count, tool_duration_us)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
         )sql",
             "insert execution_logs"));
     }
@@ -454,6 +473,17 @@ int64_t BrainStore::insertExecutionLog(std::string_view task_id,
         .bind(6, tokens_used)
         .bind(7, static_cast<int64_t>(duration.count()));
 
+    if (stats) {
+        stmt.bind(8, stats->instructions)
+            .bind(9, stats->interval)
+            .bind(10, stats->memory_before)
+            .bind(11, stats->memory)
+            .bind(12, stats->peak_memory)
+            .bind(13, stats->released_bytes)
+            .bind(14, stats->elapsed_us)
+            .bind(15, stats->tool_calls)
+            .bind(16, stats->tool_us);
+    }
     stmt.step();
     stmt.reset();
     stmt.clear();
