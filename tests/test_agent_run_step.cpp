@@ -614,3 +614,43 @@ TEST(ChatStreamer, DriverCanCancelBeforeServerSendsHeaders) {
     EXPECT_TRUE(result.get().empty());
     EXPECT_TRUE(driver.tokens.empty());
 }
+
+TEST(AgentRunStep, ResponsesUsesRawLuaAndCorrelatesItsResult) {
+    test_support::MockOpenAIServer server;
+    std::vector<json> requests;
+    server.setChatStreamHandler([&](const json &body, httplib::Response &res) {
+        requests.push_back(body);
+        const auto item = requests.size() == 1
+            ? json::parse(R"({"type":"custom_tool_call","id":"ct_9","call_id":"call_1","name":"lua","input":"return 6*7"})")
+            : json::parse(R"({"type":"message","role":"assistant","content":[{"type":"output_text","text":"done"}]})");
+        json event = {{"type", "response.completed"},
+                      {"response", {{"status", "completed"},
+                                    {"output", json::array({item})}}}};
+        res.set_content("data: " + event.dump() + "\n\n", "text/event-stream");
+    });
+    server.start();
+    if (server.port() <= 0) GTEST_SKIP();
+    auto opts = make_opts(":memory:", server.baseUrl() + "/v1/");
+    opts.max_iterations = 2;
+    opts.tool_mode = app::ToolMode::Responses;
+    Agent agent(opts, std::make_shared<NullToolRegistry>(),
+                std::make_shared<DefaultPromptManager>(),
+                std::make_shared<AllowAllConsent>(),
+                std::make_shared<NullLogger>(),
+                std::make_shared<CounterStats>());
+    openai::OpenAI client{"dummy", "", false, opts.endpoint};
+    TestDriver driver;
+    const auto reply = agent.run_step("multiply", driver, client);
+    server.stop();
+
+    ASSERT_EQ(driver.tool_events.size(), 1u);
+    EXPECT_EQ(reply, "done");
+    ASSERT_EQ(requests.size(), 2u);
+    const auto prompt = requests[0].at("input").at(0).at("content").get<std::string>();
+    EXPECT_EQ(prompt.find("<code>"), std::string::npos);
+    EXPECT_NE(prompt.find("raw Lua"), std::string::npos);
+    const auto &output = requests[1].at("input").back();
+    EXPECT_EQ(output.at("type"), "custom_tool_call_output");
+    EXPECT_EQ(output.at("call_id"), "call_1");
+    EXPECT_EQ(output.at("output"), "42");
+}

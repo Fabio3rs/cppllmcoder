@@ -21,6 +21,8 @@ struct Message {
                                         // (útil para análise de performance)
     unsigned int token_count = 0;       // Cache para não recontar toda hora
 
+    std::string protocol_json{}; // Optional native Lua call or result metadata
+
     // Converte MessageRole para string que o Ollama/OpenAI entende
     std::string role_to_string() const {
         switch (role) {
